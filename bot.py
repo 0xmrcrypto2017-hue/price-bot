@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
+# Version: v2.2
 """
-Telegram Market Price Auto-Poster (Persian)
+Telegram Market Price Auto-Poster (Persian) — v2.2
 Runs on GitHub Actions every 12 hours (09:00 & 21:00 Iran/Tehran Time)
 with zero hardcoded secrets.
 
@@ -29,8 +30,10 @@ from zoneinfo import ZoneInfo
 import requests
 
 # ---------------------------------------------------------------------------
-# Configuration
+# Version & Configuration
 # ---------------------------------------------------------------------------
+
+BOT_VERSION = "v2.2"
 
 # Optional: paste your private Telegram channel invite link here,
 # OR set CHANNEL_URL as a GitHub Actions Secret (recommended).
@@ -74,6 +77,8 @@ US_INDICES = [
     {"symbol": "^IXIC", "label": "NASDAQ", "name": "نزدک"},
     {"symbol": "^DJI", "label": "Dow Jones", "name": "داو جونز"},
 ]
+
+BRENT_OIL_SYMBOL = "BZ=F"
 
 BINANCE_ENDPOINTS = [
     "https://data-api.binance.vision/api/v3/ticker/24hr",
@@ -503,6 +508,17 @@ def fetch_gold_xau(
     return None, None, "unavailable"
 
 
+def fetch_brent_oil(session: requests.Session) -> tuple[float | None, float | None]:
+    """Fetch Brent Crude Oil (BZ=F) price and daily % change from Yahoo Finance."""
+    try:
+        price, change_pct = fetch_yahoo_quote(session, BRENT_OIL_SYMBOL)
+        if price and price > 0:
+            return price, change_pct
+    except Exception as exc:
+        logger.warning("Yahoo Finance Brent Oil (BZ=F) fetch failed: %s", exc)
+    return None, None
+
+
 def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
     """Fetch live USDT/Toman from Nobitex with Wallex and Bitpin fallbacks."""
     try:
@@ -563,41 +579,74 @@ def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
     return None, "unavailable"
 
 
-def fetch_usd_toman(session: requests.Session) -> tuple[float | None, str]:
-    """Fetch Iran free-market USD/Toman from public TGJU endpoints."""
+def fetch_tgju_market_data(session: requests.Session) -> dict[str, float | None]:
+    """
+    Fetch TGJU ajax.json ONCE per run and extract (in Toman = Rial / 10):
+      - usd_toman  (price_dollar_rl)
+      - gold18_toman (geram18)
+      - sekkeh_toman (sekee, fallback sekeb)
+    """
+    result: dict[str, float | None] = {
+        "usd_toman": None,
+        "gold18_toman": None,
+        "sekkeh_toman": None,
+    }
+
+    def _extract_from_mapping(mapping: dict[str, Any]) -> None:
+        if result["usd_toman"] is None:
+            dollar_rl = to_float((mapping.get("price_dollar_rl") or {}).get("p"))
+            if dollar_rl and dollar_rl > 100_000:
+                result["usd_toman"] = dollar_rl / 10.0
+
+        if result["gold18_toman"] is None:
+            geram18_rl = to_float((mapping.get("geram18") or {}).get("p"))
+            if geram18_rl and geram18_rl > 1_000_000:
+                result["gold18_toman"] = geram18_rl / 10.0
+
+        if result["sekkeh_toman"] is None:
+            for key in ("sekee", "sekeb"):
+                sek_rl = to_float((mapping.get(key) or {}).get("p"))
+                if sek_rl and sek_rl > 10_000_000:
+                    result["sekkeh_toman"] = sek_rl / 10.0
+                    break
+
+    # 1) Primary: call1.tgju.org/ajax.json (single request for all 3 items)
     try:
         data = get_json(session, "https://call1.tgju.org/ajax.json", timeout=12, retries=1)
         current = data.get("current", {}) if isinstance(data, dict) else {}
-        dollar = current.get("price_dollar_rl", {})
-        rial = to_float(dollar.get("p"))
-        if rial and rial > 100_000:
-            return rial / 10.0, "TGJU"
+        if isinstance(current, dict):
+            _extract_from_mapping(current)
     except Exception as exc:
         logger.warning("TGJU ajax.json failed: %s", exc)
 
-    try:
-        data = get_json(
-            session,
-            "https://api.tgju.org/v1/widget/tmp",
-            params={"keys": "price_dollar_rl"},
-            timeout=12,
-            retries=1,
-        )
-        if isinstance(data, dict):
-            indicators = data.get("response", {}).get("indicators", [])
-            for item in indicators:
-                if item.get("name") == "price_dollar_rl" or item.get("key") == "price_dollar_rl":
-                    rial = to_float(item.get("p") or item.get("price"))
-                    if rial and rial > 100_000:
-                        return rial / 10.0, "TGJU"
-            direct = data.get("current", {}).get("price_dollar_rl", {})
-            rial = to_float(direct.get("p"))
-            if rial and rial > 100_000:
-                return rial / 10.0, "TGJU"
-    except Exception as exc:
-        logger.warning("TGJU widget endpoint failed: %s", exc)
+    # 2) Fallback: widget tmp endpoint (only if any value is still missing)
+    if any(v is None for v in result.values()):
+        try:
+            data = get_json(
+                session,
+                "https://api.tgju.org/v1/widget/tmp",
+                params={"keys": "price_dollar_rl,geram18,sekee,sekeb"},
+                timeout=12,
+                retries=1,
+            )
+            if isinstance(data, dict):
+                current = data.get("current", {})
+                if isinstance(current, dict):
+                    _extract_from_mapping(current)
+                indicators = data.get("response", {}).get("indicators", [])
+                if isinstance(indicators, list):
+                    mapped = {}
+                    for item in indicators:
+                        if not isinstance(item, dict):
+                            continue
+                        k = item.get("name") or item.get("key")
+                        if k:
+                            mapped[k] = {"p": item.get("p") or item.get("price")}
+                    _extract_from_mapping(mapped)
+        except Exception as exc:
+            logger.warning("TGJU widget endpoint failed: %s", exc)
 
-    return None, "unavailable"
+    return result
 
 
 def is_excluded_symbol(base: str) -> bool:
@@ -672,9 +721,7 @@ def lookup_coingecko_contract(
     cg_id: str | None = None,
     preferred_chain: str | None = None,
 ) -> dict[str, Any] | None:
-    """
-    Fallback lookup on CoinGecko for token contract, chain, and page URL.
-    """
+    """Fallback lookup on CoinGecko for token contract, chain, and page URL."""
     sym_upper = symbol.strip().upper()
     try:
         resolved_id = cg_id
@@ -787,7 +834,6 @@ def fetch_top_gainers(
     candidates: list[dict[str, Any]] = []
     source = "unavailable"
 
-    # Primary: Binance spot 24hr tickers
     try:
         tickers = binance_cache if binance_cache is not None else fetch_binance_tickers(session)
         for t in tickers:
@@ -828,7 +874,6 @@ def fetch_top_gainers(
     except Exception as exc:
         logger.warning("Binance top gainers fetch failed: %s", exc)
 
-    # Fallback: CoinGecko top-250 by volume
     if source == "unavailable":
         try:
             data = get_json(
@@ -875,7 +920,6 @@ def fetch_top_gainers(
         except Exception as exc:
             logger.warning("CoinGecko top gainers fallback failed: %s", exc)
 
-    # Enrich each gainer with contract, chain label, and link
     for g in candidates:
         sym = g["symbol"]
         if sym in NATIVE_L1_NETWORKS:
@@ -906,7 +950,6 @@ def fetch_solana_meme_coins(session: requests.Session) -> tuple[list[dict[str, A
     Primary: CoinGecko category=solana-meme-coins + contract enrichment.
     Fallback: GeckoTerminal Solana trending pools.
     """
-    # 1) Primary: CoinGecko solana-meme-coins sorted by volume
     try:
         data = get_json(
             session,
@@ -971,7 +1014,6 @@ def fetch_solana_meme_coins(session: requests.Session) -> tuple[list[dict[str, A
     except Exception as exc:
         logger.warning("CoinGecko Solana meme coins fetch failed: %s", exc)
 
-    # 2) Fallback: GeckoTerminal Solana trending pools
     try:
         data = get_json(
             session,
@@ -1033,9 +1075,13 @@ def build_message(
     gold_price: float | None,
     gold_change: float | None,
     gold_src: str,
+    brent_price: float | None,
+    brent_change: float | None,
     usd_toman: float | None,
     usdt_toman: float | None,
     usdt_src: str,
+    gold18_toman: float | None,
+    sekkeh_toman: float | None,
     gainers: list[dict[str, Any]],
     gainers_src: str,
     solana_memes: list[dict[str, Any]],
@@ -1082,8 +1128,8 @@ def build_message(
             idx_lines.append(f"{LRM}• <b>{label}</b> ({RLI}{name}{PDI}): {RLI}در دسترس نیست{PDI}")
     sections.append("\n".join(idx_lines))
 
-    # 4. Global Gold Ounce
-    gold_lines = ["🥇 <b>انس جهانی طلا (XAU/USD)</b>"]
+    # 4. Global Gold Ounce & Brent Crude Oil
+    comm_lines = ["🥇 <b>انس جهانی طلا و نفت برنت</b>"]
     if gold_price is not None:
         numeric_part = f"<code>{fmt_usd(gold_price)}</code>"
         if gold_change is not None:
@@ -1091,13 +1137,25 @@ def build_message(
         line = f"{LRM}• <b>XAU/USD</b>: {LRI}{numeric_part}{PDI}"
         if "جایگزین" in gold_src:
             line += f" <i>({RLI}{html.escape(gold_src)}{PDI})</i>"
-        gold_lines.append(line)
+        comm_lines.append(line)
     else:
-        gold_lines.append("• در حال حاضر در دسترس نیست")
-    sections.append("\n".join(gold_lines))
+        comm_lines.append(f"{LRM}• <b>XAU/USD</b>: {RLI}در دسترس نیست{PDI}")
 
-    # 5. Iran Dollar & Tether
-    fx_lines = ["🇮🇷 <b>بازار ارز ایران (تومان)</b>"]
+    if brent_price is not None:
+        numeric_brent = f"<code>{fmt_usd(brent_price)}</code>"
+        if brent_change is not None:
+            numeric_brent += f" | {fmt_change_code(brent_change)}"
+        comm_lines.append(
+            f"{LRM}• <b>Brent Oil</b> ({RLI}نفت برنت{PDI}): {LRI}{numeric_brent}{PDI}"
+        )
+    else:
+        comm_lines.append(
+            f"{LRM}• <b>Brent Oil</b> ({RLI}نفت برنت{PDI}): {RLI}در دسترس نیست{PDI}"
+        )
+    sections.append("\n".join(comm_lines))
+
+    # 5. Iran FX & Gold Market (Toman)
+    fx_lines = ["🇮🇷 <b>بازار ارز و طلای ایران (تومان)</b>"]
     if usd_toman is not None:
         fx_lines.append(
             f"{LRM}• {RLI}دلار آزاد{PDI}: {LRI}<code>{fmt_toman(usd_toman)}</code>{PDI} {RLI}تومان{PDI}"
@@ -1111,6 +1169,20 @@ def build_message(
         )
     else:
         fx_lines.append(f"{LRM}• <b>USDT</b> ({RLI}تتر{PDI}): {RLI}در دسترس نیست{PDI}")
+
+    if gold18_toman is not None:
+        fx_lines.append(
+            f"{LRM}• {RLI}طلای ۱۸ عیار (گرمی){PDI}: {LRI}<code>{fmt_toman(gold18_toman)}</code>{PDI} {RLI}تومان{PDI}"
+        )
+    else:
+        fx_lines.append(f"{LRM}• {RLI}طلای ۱۸ عیار (گرمی){PDI}: {RLI}در دسترس نیست{PDI}")
+
+    if sekkeh_toman is not None:
+        fx_lines.append(
+            f"{LRM}• {RLI}سکه تمام بهار آزادی{PDI}: {LRI}<code>{fmt_toman(sekkeh_toman)}</code>{PDI} {RLI}تومان{PDI}"
+        )
+    else:
+        fx_lines.append(f"{LRM}• {RLI}سکه تمام بهار آزادی{PDI}: {RLI}در دسترس نیست{PDI}")
     sections.append("\n".join(fx_lines))
 
     # 6. Top Gainers > +20% (with contract, chain & link)
@@ -1178,7 +1250,7 @@ def build_message(
                 )
     sections.append("\n".join(meme_lines))
 
-    # 8. Footer — MrCrypto (no sources list)
+    # 8. Footer — MrCrypto (NO sources list)
     url = (channel_url if channel_url is not None else CHANNEL_URL).strip()
     if url:
         brand = f'<a href="{html.escape(url, quote=True)}"><b>MrCrypto</b></a>'
@@ -1226,7 +1298,6 @@ def split_telegram_message(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -
         if len(section) <= max_len:
             current = section
         else:
-            # Fallback: split oversized single section on newline boundary
             buf = ""
             for line in section.split("\n"):
                 line_cand = line if not buf else f"{buf}\n{line}"
@@ -1277,6 +1348,8 @@ def send_telegram_message(
 # ---------------------------------------------------------------------------
 
 def main() -> int:
+    logger.info("Bot version: %s", BOT_VERSION)
+
     parser = argparse.ArgumentParser(description="Telegram Persian market price auto-poster")
     parser.add_argument(
         "--dry-run",
@@ -1306,8 +1379,9 @@ def main() -> int:
     majors, _ = fetch_major_crypto(session, binance_cache=binance_cache)
     indices, _ = fetch_us_indices(session)
     gold_price, gold_change, gold_src = fetch_gold_xau(session, binance_cache=binance_cache)
+    brent_price, brent_change = fetch_brent_oil(session)
     usdt_toman, usdt_src = fetch_usdt_toman(session)
-    usd_toman, _ = fetch_usd_toman(session)
+    tgju_data = fetch_tgju_market_data(session)
     gainers, gainers_src = fetch_top_gainers(session, binance_cache=binance_cache)
     solana_memes, solana_src = fetch_solana_meme_coins(session)
 
@@ -1317,9 +1391,13 @@ def main() -> int:
         gold_price=gold_price,
         gold_change=gold_change,
         gold_src=gold_src,
-        usd_toman=usd_toman,
+        brent_price=brent_price,
+        brent_change=brent_change,
+        usd_toman=tgju_data["usd_toman"],
         usdt_toman=usdt_toman,
         usdt_src=usdt_src,
+        gold18_toman=tgju_data["gold18_toman"],
+        sekkeh_toman=tgju_data["sekkeh_toman"],
         gainers=gainers,
         gainers_src=gainers_src,
         solana_memes=solana_memes,
