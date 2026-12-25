@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Version: v2.2
+# Version: v2.3
 """
-Telegram Market Price Auto-Poster (Persian) — v2.2
+Telegram Market Price Auto-Poster (Persian) — v2.3
 Runs on GitHub Actions every 12 hours (09:00 & 21:00 Iran/Tehran Time)
 with zero hardcoded secrets.
 
@@ -33,7 +33,7 @@ import requests
 # Version & Configuration
 # ---------------------------------------------------------------------------
 
-BOT_VERSION = "v2.2"
+BOT_VERSION = "v2.3"
 
 # Optional: paste your private Telegram channel invite link here,
 # OR set CHANNEL_URL as a GitHub Actions Secret (recommended).
@@ -47,10 +47,11 @@ TELEGRAM_MAX_MESSAGE_LEN = 3900  # Safety margin under Telegram's 4096-char limi
 
 DIVIDER = "━━━━━━━━━━━━━━━━━━"
 
-# Unicode BiDi controls to prevent RTL/LTR price & percentage swapping in Telegram
-LRM = "\u200e"  # Left-to-Right Mark
+# Unicode BiDi controls:
+#   - RLM (\u200f) at start of EVERY line keeps Telegram paragraphs RIGHT-aligned (RTL)
+#   - LRI..PDI (\u2066...\u2069) wraps prices, percentages & numbers so '$' and '%' never swap
+RLM = "\u200f"  # Right-to-Left Mark
 LRI = "\u2066"  # Left-to-Right Isolate
-RLI = "\u2067"  # Right-to-Left Isolate
 PDI = "\u2069"  # Pop Directional Isolate
 
 USER_AGENT = (
@@ -89,7 +90,19 @@ MIN_GAINER_VOLUME_USD = 5_000_000.0
 MIN_GAINER_CHANGE_PCT = 20.0
 MAX_GAINERS_SHOWN = 10
 
-SOLANA_MEME_LIMIT = 5
+# Solana New High-Momentum Watchlist criteria
+SOLANA_WATCHLIST_LIMIT = 10
+SOLANA_MAX_AGE_DAYS = 30
+SOLANA_MIN_VOLUME_USD = 300_000.0
+
+SOLANA_EXCLUDED_SYMBOLS = {
+    "SOL", "WSOL", "USDC", "USDT", "WBTC", "WETH", "ETH", "BTC",
+    "JLP", "JUP", "RAY", "MSOL", "JITOSOL", "BSOL", "INF", "PYTH",
+    "ORCA", "BONK", "WIF", "POPCAT", "BOME", "MEW", "PENGU", "TRUMP",
+    "FARTCOIN", "PNUT", "PYUSD", "USDH", "UXD", "DAI", "USDS", "CBBTC",
+    "TBTC", "EURC", "BONK", "HNT", "MOBILE", "IOT", "RNDR", "RENDER",
+    "KMNO", "DRIFT", "JTO", "W", "TNSR", "IO", "NOS", "SLERF", "MYRO",
+}
 
 LEVERAGED_SUFFIXES = ("UP", "DOWN", "BULL", "BEAR")
 STABLECOIN_BASES = {
@@ -242,8 +255,23 @@ def to_float(value: Any) -> float | None:
         return None
 
 
+def parse_iso_datetime(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
 # ---------------------------------------------------------------------------
-# Formatting helpers (BiDi-safe for Telegram RTL/LTR mixing)
+# Formatting helpers (BiDi-safe, Right-Aligned RTL)
 # ---------------------------------------------------------------------------
 
 def fmt_usd(price: float) -> str:
@@ -269,7 +297,7 @@ def fmt_compact_usd(amount: float) -> str:
     if amount >= 1_000_000_000:
         return f"${amount / 1_000_000_000:,.2f}B"
     if amount >= 1_000_000:
-        return f"${amount / 1_000_000:,.1f}M"
+        return f"${amount / 1_000_000:,.2f}M"
     if amount >= 1_000:
         return f"${amount / 1_000:,.1f}K"
     return f"${amount:,.0f}"
@@ -283,14 +311,20 @@ def fmt_toman(amount: float) -> str:
     return f"{round(amount):,}"
 
 
-def fmt_change_code(pct: float | None) -> str:
-    if pct is None:
-        return "نامشخص"
+def fmt_pct_value(pct: float) -> str:
     if pct > 0:
-        return f"<code>+{pct:.2f}%</code> 🟢"
+        return f"+{pct:.2f}%"
+    return f"{pct:.2f}%"
+
+
+def fmt_change_dot(pct: float | None) -> str:
+    if pct is None:
+        return "⚪"
+    if pct > 0:
+        return "🟢"
     if pct < 0:
-        return f"<code>{pct:.2f}%</code> 🔴"
-    return "<code>0.00%</code> ⚪"
+        return "🔴"
+    return "⚪"
 
 
 def fmt_chain_label(raw_chain: str | None) -> str:
@@ -582,7 +616,7 @@ def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
 def fetch_tgju_market_data(session: requests.Session) -> dict[str, float | None]:
     """
     Fetch TGJU ajax.json ONCE per run and extract (in Toman = Rial / 10):
-      - usd_toman  (price_dollar_rl)
+      - usd_toman    (price_dollar_rl)
       - gold18_toman (geram18)
       - sekkeh_toman (sekee, fallback sekeb)
     """
@@ -610,7 +644,6 @@ def fetch_tgju_market_data(session: requests.Session) -> dict[str, float | None]
                     result["sekkeh_toman"] = sek_rl / 10.0
                     break
 
-    # 1) Primary: call1.tgju.org/ajax.json (single request for all 3 items)
     try:
         data = get_json(session, "https://call1.tgju.org/ajax.json", timeout=12, retries=1)
         current = data.get("current", {}) if isinstance(data, dict) else {}
@@ -619,7 +652,6 @@ def fetch_tgju_market_data(session: requests.Session) -> dict[str, float | None]
     except Exception as exc:
         logger.warning("TGJU ajax.json failed: %s", exc)
 
-    # 2) Fallback: widget tmp endpoint (only if any value is still missing)
     if any(v is None for v in result.values()):
         try:
             data = get_json(
@@ -667,10 +699,6 @@ def lookup_dexscreener_token(
     symbol: str,
     preferred_chain: str | None = None,
 ) -> dict[str, Any] | None:
-    """
-    Search DexScreener for the highest-liquidity pair matching baseToken.symbol.
-    Returns dict with keys: chain, contract, url, link_label.
-    """
     sym_upper = symbol.strip().upper()
     try:
         data = get_json(
@@ -721,7 +749,6 @@ def lookup_coingecko_contract(
     cg_id: str | None = None,
     preferred_chain: str | None = None,
 ) -> dict[str, Any] | None:
-    """Fallback lookup on CoinGecko for token contract, chain, and page URL."""
     sym_upper = symbol.strip().upper()
     try:
         resolved_id = cg_id
@@ -795,7 +822,6 @@ def enrich_token_info(
     cg_id: str | None = None,
     preferred_chain: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve contract address, blockchain label, and DexScreener/CoinGecko link."""
     sym_upper = symbol.strip().upper()
     info = lookup_dexscreener_token(session, sym_upper, preferred_chain=preferred_chain)
     if info and info.get("contract"):
@@ -826,11 +852,6 @@ def fetch_top_gainers(
     session: requests.Session,
     binance_cache: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """
-    Return liquid USDT spot pairs strictly > +20.0% in 24h (max 10),
-    sorted descending by 24h percentage change, enriched with contract,
-    blockchain name, and clickable link.
-    """
     candidates: list[dict[str, Any]] = []
     source = "unavailable"
 
@@ -941,132 +962,215 @@ def fetch_top_gainers(
 
 
 # ---------------------------------------------------------------------------
-# Top 5 Solana Meme Coins
+# Watchlist: 10 NEW High-Momentum Solana Meme Coins (<= 30 days)
 # ---------------------------------------------------------------------------
 
-def fetch_solana_meme_coins(session: requests.Session) -> tuple[list[dict[str, Any]], str]:
+def filter_solana_watchlist(
+    candidates: list[dict[str, Any]],
+    now_dt: datetime | None = None,
+    max_age_days: int = SOLANA_MAX_AGE_DAYS,
+    min_volume_usd: float = SOLANA_MIN_VOLUME_USD,
+    limit: int = SOLANA_WATCHLIST_LIMIT,
+) -> list[dict[str, Any]]:
     """
-    Fetch top 5 Solana meme coins by 24h trading volume.
-    Primary: CoinGecko category=solana-meme-coins + contract enrichment.
-    Fallback: GeckoTerminal Solana trending pools.
+    Strictly filter Solana meme coin candidates:
+      - created within last `max_age_days` (0 <= age_days <= 30)
+      - 24h volume >= min_volume_usd ($300,000)
+      - positive 24h growth (change_24h > 0)
+      - exclude majors/stables/wrapped/legacy tokens
+      - deduplicate by mint/contract address keeping highest volume pool
+      - sort descending by 24h % growth, capped at `limit` (10)
     """
-    try:
-        data = get_json(
-            session,
-            "https://api.coingecko.com/api/v3/coins/markets",
-            params={
-                "vs_currency": "usd",
-                "category": "solana-meme-coins",
-                "order": "volume_desc",
-                "per_page": 15,
-                "page": 1,
-                "sparkline": "false",
-                "price_change_percentage": "24h",
-            },
-            retries=1,
-        )
-        if isinstance(data, list) and data:
-            coins: list[dict[str, Any]] = []
-            for row in data:
-                if len(coins) >= SOLANA_MEME_LIMIT:
-                    break
-                if not isinstance(row, dict):
+    ref_now = now_dt or datetime.now(timezone.utc)
+    best_by_mint: dict[str, dict[str, Any]] = {}
+
+    for c in candidates:
+        contract = str(c.get("contract") or "").strip()
+        sym = str(c.get("symbol") or "").strip().upper()
+        name = str(c.get("name") or sym).strip()
+        price = to_float(c.get("price"))
+        vol = to_float(c.get("volume"))
+        chg = to_float(c.get("change_24h"))
+        created_at = c.get("created_at")
+
+        if not contract or not sym:
+            continue
+        if sym in SOLANA_EXCLUDED_SYMBOLS or is_excluded_symbol(sym):
+            continue
+        if price is None or price <= 0:
+            continue
+        if vol is None or vol < min_volume_usd:
+            continue
+        if chg is None or chg <= 0:
+            continue
+        if not isinstance(created_at, datetime):
+            continue
+
+        age_seconds = (ref_now - created_at).total_seconds()
+        if age_seconds < 0:
+            age_seconds = 0
+        age_days = age_seconds / 86400.0
+        if age_days > max_age_days:
+            continue
+
+        item = {
+            "symbol": sym,
+            "name": name,
+            "price": price,
+            "change_24h": chg,
+            "volume": vol,
+            "age_days": max(0, int(age_days)),
+            "contract": contract,
+            "url": str(c.get("url") or f"https://dexscreener.com/solana/{contract}"),
+            "liquidity": to_float(c.get("liquidity")) or 0.0,
+        }
+
+        existing = best_by_mint.get(contract)
+        if existing is None or (item["volume"], item["liquidity"]) > (existing["volume"], existing["liquidity"]):
+            best_by_mint[contract] = item
+
+    ranked = sorted(best_by_mint.values(), key=lambda x: x["change_24h"], reverse=True)
+    return ranked[:limit]
+
+
+def _collect_geckoterminal_solana(session: requests.Session) -> list[dict[str, Any]]:
+    urls = [
+        "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1",
+        "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=2",
+        "https://api.geckoterminal.com/api/v2/networks/solana/pools?sort=h24_volume_usd_desc&page=1",
+        "https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1",
+    ]
+    out: list[dict[str, Any]] = []
+    for url in urls:
+        try:
+            data = get_json(session, url, timeout=12, retries=1)
+            pools = data.get("data") if isinstance(data, dict) else []
+            if not isinstance(pools, list):
+                continue
+            for pool in pools:
+                if not isinstance(pool, dict):
                     continue
-                sym = str(row.get("symbol", "")).strip().upper()
-                name = str(row.get("name", sym)).strip()
-                cg_id = row.get("id")
-                price = to_float(row.get("current_price"))
-                chg = to_float(row.get("price_change_percentage_24h"))
-                vol = to_float(row.get("total_volume"))
-                if not sym or price is None or price <= 0 or vol is None:
+                attrs = pool.get("attributes") or {}
+                rel = (pool.get("relationships") or {}).get("base_token", {}).get("data", {})
+                token_id = str(rel.get("id", ""))
+                contract = token_id.split("_", 1)[1] if token_id.startswith("solana_") else ""
+                if not contract:
                     continue
 
-                info = enrich_token_info(
-                    session,
-                    sym,
-                    cg_id=cg_id,
-                    preferred_chain="solana",
+                raw_name = str(attrs.get("name", ""))
+                sym = raw_name.split("/")[0].strip().upper() if "/" in raw_name else raw_name.strip().upper()
+                display_name = raw_name.split("/")[0].strip() if "/" in raw_name else raw_name.strip()
+
+                created_at = parse_iso_datetime(attrs.get("pool_created_at"))
+                price = to_float(attrs.get("base_token_price_usd"))
+                chg = to_float((attrs.get("price_change_percentage") or {}).get("h24"))
+                vol = to_float((attrs.get("volume_usd") or {}).get("h24"))
+                liq = to_float(attrs.get("reserve_in_usd")) or 0.0
+
+                out.append({
+                    "symbol": sym,
+                    "name": display_name or sym,
+                    "price": price,
+                    "change_24h": chg,
+                    "volume": vol,
+                    "liquidity": liq,
+                    "created_at": created_at,
+                    "contract": contract,
+                    "url": f"https://dexscreener.com/solana/{contract}",
+                })
+        except Exception as exc:
+            logger.warning("GeckoTerminal Solana fetch failed (%s): %s", url, exc)
+    return out
+
+
+def _collect_dexscreener_solana(session: requests.Session) -> list[dict[str, Any]]:
+    discovery_urls = [
+        "https://api.dexscreener.com/token-boosts/top/v1",
+        "https://api.dexscreener.com/token-profiles/latest/v1",
+    ]
+    mints: list[str] = []
+    seen: set[str] = set()
+    for url in discovery_urls:
+        try:
+            data = get_json(session, url, timeout=10, retries=1)
+            if not isinstance(data, list):
+                continue
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("chainId", "")).lower() != "solana":
+                    continue
+                addr = str(item.get("tokenAddress") or "").strip()
+                if addr and addr not in seen:
+                    seen.add(addr)
+                    mints.append(addr)
+        except Exception as exc:
+            logger.warning("DexScreener discovery failed (%s): %s", url, exc)
+
+    out: list[dict[str, Any]] = []
+    # Batch query up to 30 addresses per request (cap total at 60 to stay fast)
+    for start in range(0, min(len(mints), 60), 30):
+        batch = mints[start:start + 30]
+        if not batch:
+            continue
+        url = f"https://api.dexscreener.com/tokens/v1/solana/{','.join(batch)}"
+        try:
+            pairs = get_json(session, url, timeout=12, retries=1)
+            if not isinstance(pairs, list):
+                continue
+            for pair in pairs:
+                if not isinstance(pair, dict):
+                    continue
+                base = pair.get("baseToken") or {}
+                contract = str(base.get("address") or "").strip()
+                sym = str(base.get("symbol") or "").strip().upper()
+                name = str(base.get("name") or sym).strip()
+                price = to_float(pair.get("priceUsd"))
+                vol = to_float((pair.get("volume") or {}).get("h24"))
+                chg = to_float((pair.get("priceChange") or {}).get("h24"))
+                liq = to_float((pair.get("liquidity") or {}).get("usd")) or 0.0
+                pair_created_ms = to_float(pair.get("pairCreatedAt"))
+                created_at = (
+                    datetime.fromtimestamp(pair_created_ms / 1000.0, tz=timezone.utc)
+                    if pair_created_ms and pair_created_ms > 0
+                    else None
                 )
-                contract = info.get("contract")
-                if not contract and cg_id:
-                    cg_url = f"https://www.coingecko.com/en/coins/{cg_id}"
-                    url = info.get("url") or cg_url
-                    link_label = info.get("link_label") or "CoinGecko"
-                elif contract:
-                    url = info.get("url") or f"https://dexscreener.com/solana/{contract}"
-                    link_label = info.get("link_label") or "DexScreener"
-                else:
-                    url = f"https://www.coingecko.com/en/coins/{cg_id}" if cg_id else f"https://dexscreener.com/search?q={quote(sym)}"
-                    link_label = "CoinGecko" if cg_id else "DexScreener"
+                pair_url = str(pair.get("url") or f"https://dexscreener.com/solana/{contract}")
 
-                coins.append({
+                out.append({
                     "symbol": sym,
                     "name": name,
                     "price": price,
                     "change_24h": chg,
                     "volume": vol,
+                    "liquidity": liq,
+                    "created_at": created_at,
                     "contract": contract,
-                    "url": url,
-                    "link_label": link_label,
+                    "url": pair_url,
                 })
-            if coins:
-                return coins, "CoinGecko"
-    except Exception as exc:
-        logger.warning("CoinGecko Solana meme coins fetch failed: %s", exc)
+        except Exception as exc:
+            logger.warning("DexScreener batch token fetch failed: %s", exc)
 
-    try:
-        data = get_json(
-            session,
-            "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools",
-            retries=1,
-        )
-        pools = data.get("data") if isinstance(data, dict) else []
-        seen_contracts: set[str] = set()
-        coins = []
-        for pool in pools:
-            if not isinstance(pool, dict):
-                continue
-            attrs = pool.get("attributes") or {}
-            rel = (pool.get("relationships") or {}).get("base_token", {}).get("data", {})
-            token_id = str(rel.get("id", ""))
-            contract = token_id.split("_", 1)[1] if "_" in token_id else ""
-            if not contract or contract in seen_contracts:
-                continue
+    return out
 
-            raw_name = str(attrs.get("name", ""))
-            sym = raw_name.split("/")[0].strip().upper() if "/" in raw_name else raw_name.strip().upper()
-            if not sym or is_excluded_symbol(sym):
-                continue
 
-            price = to_float(attrs.get("base_token_price_usd"))
-            chg = to_float((attrs.get("price_change_percentage") or {}).get("h24"))
-            vol = to_float((attrs.get("volume_usd") or {}).get("h24"))
-            if price is None or price <= 0 or vol is None:
-                continue
+def fetch_solana_new_watchlist(session: requests.Session) -> tuple[list[dict[str, Any]], str]:
+    """Combine GeckoTerminal + DexScreener public APIs for the 10-coin Solana watchlist."""
+    candidates: list[dict[str, Any]] = []
+    gt = _collect_geckoterminal_solana(session)
+    ds = _collect_dexscreener_solana(session)
+    candidates.extend(gt)
+    candidates.extend(ds)
 
-            seen_contracts.add(contract)
-            coins.append({
-                "symbol": sym,
-                "name": sym,
-                "price": price,
-                "change_24h": chg,
-                "volume": vol,
-                "contract": contract,
-                "url": f"https://dexscreener.com/solana/{contract}",
-                "link_label": "DexScreener",
-            })
+    if not candidates:
+        return [], "unavailable"
 
-        coins.sort(key=lambda x: x["volume"], reverse=True)
-        if coins:
-            return coins[:SOLANA_MEME_LIMIT], "GeckoTerminal"
-    except Exception as exc:
-        logger.warning("GeckoTerminal Solana fallback failed: %s", exc)
-
-    return [], "unavailable"
+    filtered = filter_solana_watchlist(candidates)
+    return filtered, "ok"
 
 
 # ---------------------------------------------------------------------------
-# Message Builder (Telegram HTML, strictly BiDi-safe)
+# Message Builder (Telegram HTML, strictly RIGHT-ALIGNED RTL + LTR numbers)
 # ---------------------------------------------------------------------------
 
 def build_message(
@@ -1084,7 +1188,7 @@ def build_message(
     sekkeh_toman: float | None,
     gainers: list[dict[str, Any]],
     gainers_src: str,
-    solana_memes: list[dict[str, Any]],
+    solana_watchlist: list[dict[str, Any]],
     solana_src: str,
     channel_url: str | None = None,
 ) -> str:
@@ -1093,104 +1197,104 @@ def build_message(
     # 1. Header
     sections.append(
         "\n".join([
-            "📊 <b>گزارش بازارهای مالی</b>",
-            f"🕒 {html.escape(tehran_timestamp())}",
+            f"{RLM}📊 <b>گزارش بازارهای مالی</b>",
+            f"{RLM}🕒 {html.escape(tehran_timestamp())}",
         ])
     )
 
-    # 2. Major Crypto (11 coins) — strictly LTR-isolated price & %
-    crypto_lines = ["🪙 <b>ارزهای دیجیتال (تغییرات ۲۴ ساعته)</b>"]
+    # 2. Major Crypto (11 coins) — RLM right-aligned, Persian first, LRI numeric pair
+    crypto_lines = [f"{RLM}🪙 <b>ارزهای دیجیتال (تغییرات ۲۴ ساعته)</b>"]
     if majors:
         for coin in majors:
             sym = html.escape(coin["symbol"])
             name = html.escape(coin["name"])
             price_s = fmt_usd(coin["price"])
-            chg_s = fmt_change_code(coin["change_24h"])
-            crypto_lines.append(
-                f"{LRM}• <b>{sym}</b> ({RLI}{name}{PDI}): {LRI}<code>{price_s}</code> | {chg_s}{PDI}"
-            )
+            chg = coin["change_24h"]
+            if chg is not None:
+                metric = f"{LRI}<code>{price_s}</code> | <code>{fmt_pct_value(chg)}</code>{PDI} {fmt_change_dot(chg)}"
+            else:
+                metric = f"{LRI}<code>{price_s}</code>{PDI}"
+            crypto_lines.append(f"{RLM}• <b>{name}</b> ({sym}): {metric}")
     else:
-        crypto_lines.append("• در حال حاضر در دسترس نیست")
+        crypto_lines.append(f"{RLM}• در حال حاضر در دسترس نیست")
     sections.append("\n".join(crypto_lines))
 
-    # 3. US Stock Indices — strictly LTR-isolated price & %
-    idx_lines = ["🇺🇸 <b>شاخص‌های بورس آمریکا (تغییرات روزانه)</b>"]
+    # 3. US Stock Indices — RLM right-aligned, Persian first, LRI numeric pair
+    idx_lines = [f"{RLM}🇺🇸 <b>شاخص‌های بورس آمریکا (تغییرات روزانه)</b>"]
     for idx in indices:
         name = html.escape(idx["name"])
         label = html.escape(idx["label"])
         if idx["price"] is not None:
             price_s = fmt_index(idx["price"])
-            chg_s = fmt_change_code(idx["change_pct"])
-            idx_lines.append(
-                f"{LRM}• <b>{label}</b> ({RLI}{name}{PDI}): {LRI}<code>{price_s}</code> | {chg_s}{PDI}"
-            )
+            chg = idx["change_pct"]
+            if chg is not None:
+                metric = f"{LRI}<code>{price_s}</code> | <code>{fmt_pct_value(chg)}</code>{PDI} {fmt_change_dot(chg)}"
+            else:
+                metric = f"{LRI}<code>{price_s}</code>{PDI}"
+            idx_lines.append(f"{RLM}• <b>{name}</b> ({label}): {metric}")
         else:
-            idx_lines.append(f"{LRM}• <b>{label}</b> ({RLI}{name}{PDI}): {RLI}در دسترس نیست{PDI}")
+            idx_lines.append(f"{RLM}• <b>{name}</b> ({label}): در دسترس نیست")
     sections.append("\n".join(idx_lines))
 
     # 4. Global Gold Ounce & Brent Crude Oil
-    comm_lines = ["🥇 <b>انس جهانی طلا و نفت برنت</b>"]
+    comm_lines = [f"{RLM}🥇 <b>انس جهانی طلا و نفت برنت</b>"]
     if gold_price is not None:
-        numeric_part = f"<code>{fmt_usd(gold_price)}</code>"
         if gold_change is not None:
-            numeric_part += f" | {fmt_change_code(gold_change)}"
-        line = f"{LRM}• <b>XAU/USD</b>: {LRI}{numeric_part}{PDI}"
+            metric = f"{LRI}<code>{fmt_usd(gold_price)}</code> | <code>{fmt_pct_value(gold_change)}</code>{PDI} {fmt_change_dot(gold_change)}"
+        else:
+            metric = f"{LRI}<code>{fmt_usd(gold_price)}</code>{PDI}"
+        line = f"{RLM}• <b>اونس جهانی طلا</b> (XAU/USD): {metric}"
         if "جایگزین" in gold_src:
-            line += f" <i>({RLI}{html.escape(gold_src)}{PDI})</i>"
+            line += f" <i>({html.escape(gold_src)})</i>"
         comm_lines.append(line)
     else:
-        comm_lines.append(f"{LRM}• <b>XAU/USD</b>: {RLI}در دسترس نیست{PDI}")
+        comm_lines.append(f"{RLM}• <b>اونس جهانی طلا</b> (XAU/USD): در دسترس نیست")
 
     if brent_price is not None:
-        numeric_brent = f"<code>{fmt_usd(brent_price)}</code>"
         if brent_change is not None:
-            numeric_brent += f" | {fmt_change_code(brent_change)}"
-        comm_lines.append(
-            f"{LRM}• <b>Brent Oil</b> ({RLI}نفت برنت{PDI}): {LRI}{numeric_brent}{PDI}"
-        )
+            metric_b = f"{LRI}<code>{fmt_usd(brent_price)}</code> | <code>{fmt_pct_value(brent_change)}</code>{PDI} {fmt_change_dot(brent_change)}"
+        else:
+            metric_b = f"{LRI}<code>{fmt_usd(brent_price)}</code>{PDI}"
+        comm_lines.append(f"{RLM}• <b>نفت برنت</b> (Brent): {metric_b}")
     else:
-        comm_lines.append(
-            f"{LRM}• <b>Brent Oil</b> ({RLI}نفت برنت{PDI}): {RLI}در دسترس نیست{PDI}"
-        )
+        comm_lines.append(f"{RLM}• <b>نفت برنت</b> (Brent): در دسترس نیست")
     sections.append("\n".join(comm_lines))
 
     # 5. Iran FX & Gold Market (Toman)
-    fx_lines = ["🇮🇷 <b>بازار ارز و طلای ایران (تومان)</b>"]
+    fx_lines = [f"{RLM}🇮🇷 <b>بازار ارز و طلای ایران (تومان)</b>"]
     if usd_toman is not None:
-        fx_lines.append(
-            f"{LRM}• {RLI}دلار آزاد{PDI}: {LRI}<code>{fmt_toman(usd_toman)}</code>{PDI} {RLI}تومان{PDI}"
-        )
+        fx_lines.append(f"{RLM}• <b>دلار آزاد:</b> {LRI}<code>{fmt_toman(usd_toman)}</code>{PDI} تومان")
     else:
-        fx_lines.append(f"{LRM}• {RLI}دلار آزاد{PDI}: {RLI}در دسترس نیست{PDI}")
+        fx_lines.append(f"{RLM}• <b>دلار آزاد:</b> در دسترس نیست")
 
     if usdt_toman is not None:
         fx_lines.append(
-            f"{LRM}• <b>USDT</b> ({RLI}تتر{PDI}): {LRI}<code>{fmt_toman(usdt_toman)}</code>{PDI} {RLI}تومان{PDI} <i>({RLI}{html.escape(usdt_src)}{PDI})</i>"
+            f"{RLM}• <b>تتر</b> (USDT): {LRI}<code>{fmt_toman(usdt_toman)}</code>{PDI} تومان <i>({html.escape(usdt_src)})</i>"
         )
     else:
-        fx_lines.append(f"{LRM}• <b>USDT</b> ({RLI}تتر{PDI}): {RLI}در دسترس نیست{PDI}")
+        fx_lines.append(f"{RLM}• <b>تتر</b> (USDT): در دسترس نیست")
 
     if gold18_toman is not None:
         fx_lines.append(
-            f"{LRM}• {RLI}طلای ۱۸ عیار (گرمی){PDI}: {LRI}<code>{fmt_toman(gold18_toman)}</code>{PDI} {RLI}تومان{PDI}"
+            f"{RLM}• <b>طلای ۱۸ عیار (گرمی):</b> {LRI}<code>{fmt_toman(gold18_toman)}</code>{PDI} تومان"
         )
     else:
-        fx_lines.append(f"{LRM}• {RLI}طلای ۱۸ عیار (گرمی){PDI}: {RLI}در دسترس نیست{PDI}")
+        fx_lines.append(f"{RLM}• <b>طلای ۱۸ عیار (گرمی):</b> در دسترس نیست")
 
     if sekkeh_toman is not None:
         fx_lines.append(
-            f"{LRM}• {RLI}سکه تمام بهار آزادی{PDI}: {LRI}<code>{fmt_toman(sekkeh_toman)}</code>{PDI} {RLI}تومان{PDI}"
+            f"{RLM}• <b>سکه تمام بهار آزادی:</b> {LRI}<code>{fmt_toman(sekkeh_toman)}</code>{PDI} تومان"
         )
     else:
-        fx_lines.append(f"{LRM}• {RLI}سکه تمام بهار آزادی{PDI}: {RLI}در دسترس نیست{PDI}")
+        fx_lines.append(f"{RLM}• <b>سکه تمام بهار آزادی:</b> در دسترس نیست")
     sections.append("\n".join(fx_lines))
 
     # 6. Top Gainers > +20% (with contract, chain & link)
-    gainer_lines = ["🚀 <b>ارزهای با رشد بالای ۲۰٪ (۲۴ ساعت گذشته)</b>"]
+    gainer_lines = [f"{RLM}🚀 <b>ارزهای با رشد بالای ۲۰٪ (۲۴ ساعت گذشته)</b>"]
     if gainers_src == "unavailable":
-        gainer_lines.append("• اطلاعات این بخش در حال حاضر در دسترس نیست.")
+        gainer_lines.append(f"{RLM}• اطلاعات این بخش در حال حاضر در دسترس نیست.")
     elif not gainers:
-        gainer_lines.append("• در ۲۴ ساعت گذشته ارز معتبری رشد بالای ۲۰٪ نداشته است.")
+        gainer_lines.append(f"{RLM}• در ۲۴ ساعت گذشته ارز معتبری رشد بالای ۲۰٪ نداشته است.")
     else:
         for g in gainers:
             sym = html.escape(g["symbol"])
@@ -1202,52 +1306,57 @@ def build_message(
             link_label = html.escape(g.get("link_label") or "DexScreener")
 
             gainer_lines.append(
-                f"{LRM}• <b>{sym}</b>: {LRI}<code>{price_s}</code> | <b>+{pct:.1f}%</b> 🔥{PDI}"
+                f"{RLM}• <b>{sym}</b>: {LRI}<code>{price_s}</code> | <code>+{pct:.1f}%</code>{PDI} 🔥"
             )
             if contract:
                 chain_text = f"شبکه: {chain}" if chain else "کانتراکت"
                 gainer_lines.append(
-                    f"  {RLI}{chain_text}{PDI}: <code>{html.escape(contract)}</code>"
+                    f"{RLM}   {chain_text}: {LRI}<code>{html.escape(contract)}</code>{PDI}"
                 )
             elif g.get("is_native") and chain:
-                gainer_lines.append(f"  کوین بومی شبکه {chain} (بدون کانتراکت)")
+                gainer_lines.append(f"{RLM}   کوین بومی شبکه {chain} (بدون کانتراکت)")
             else:
-                gainer_lines.append("  کانتراکت در دسترس نیست")
+                gainer_lines.append(f"{RLM}   کانتراکت در دسترس نیست")
 
             if url:
                 gainer_lines.append(
-                    f'  🔗 <a href="{html.escape(url, quote=True)}">{link_label}</a>'
+                    f'{RLM}   🔗 <a href="{html.escape(url, quote=True)}">{link_label}</a>'
                 )
     sections.append("\n".join(gainer_lines))
 
-    # 7. Top 5 Solana Meme Coins
-    meme_lines = ["🐸 <b>۵ میم‌کوین برتر سولانا (بر اساس حجم ۲۴ ساعته)</b>"]
-    if solana_src == "unavailable" or not solana_memes:
-        meme_lines.append("• اطلاعات این بخش در حال حاضر در دسترس نیست.")
+    # 7. Watchlist: 10 NEW High-Momentum Solana Meme Coins (<= 30 days)
+    meme_lines = [f"{RLM}🐸 <b>واچ‌لیست ۱۰ میم‌کوین جدید و پررشد سولانا — ۳۰ روز اخیر</b>"]
+    if solana_src == "unavailable":
+        meme_lines.append(f"{RLM}• اطلاعات این بخش در حال حاضر در دسترس نیست.")
+    elif not solana_watchlist:
+        meme_lines.append(
+            f"{RLM}• فعلاً توکن جدیدی (زیر ۳۰ روز) با حجم بالای ۳۰۰ هزار دلار و رشد مثبت یافت نشد."
+        )
     else:
-        for i, m in enumerate(solana_memes, start=1):
+        for i, m in enumerate(solana_watchlist, start=1):
             sym = html.escape(m["symbol"])
             name = html.escape(m.get("name") or sym)
             price_s = fmt_usd(m["price"])
-            chg_s = fmt_change_code(m.get("change_24h"))
+            chg = m["change_24h"]
             vol_s = fmt_compact_usd(m["volume"])
-            contract = m.get("contract")
-            url = m.get("url") or ""
-            link_label = html.escape(m.get("link_label") or "DexScreener")
+            age_d = m["age_days"]
+            contract = html.escape(m["contract"])
+            url = m["url"]
 
-            title = f"<b>{sym}</b> ({name})" if name.upper() != sym.upper() else f"<b>{sym}</b>"
+            title = f"{name} ({sym})" if name.upper() != sym.upper() else sym
+            meme_lines.append(f"{RLM}<b>{i}. {title}</b>")
             meme_lines.append(
-                f"{LRM}{i}. {title}: {LRI}<code>{price_s}</code> | {chg_s}{PDI}"
+                f"{RLM}   قیمت: {LRI}<code>{price_s}</code>{PDI} | رشد ۲۴ساعت: {LRI}<code>{fmt_pct_value(chg)}</code>{PDI} 🟢"
             )
-            meme_lines.append(f"{LRM}  {RLI}حجم ۲۴ساعته{PDI}: {LRI}<code>{vol_s}</code>{PDI}")
-            if contract:
-                meme_lines.append(f"  {RLI}کانتراکت سولانا{PDI}: <code>{html.escape(contract)}</code>")
-            else:
-                meme_lines.append("  کانتراکت در دسترس نیست")
-            if url:
-                meme_lines.append(
-                    f'  🔗 <a href="{html.escape(url, quote=True)}">{link_label}</a>'
-                )
+            meme_lines.append(
+                f"{RLM}   حجم ۲۴ساعت: {LRI}<code>{vol_s}</code>{PDI} | سن: {LRI}<code>{age_d}</code>{PDI} روز"
+            )
+            meme_lines.append(
+                f"{RLM}   کانتراکت: {LRI}<code>{contract}</code>{PDI}"
+            )
+            meme_lines.append(
+                f'{RLM}   🔗 <a href="{html.escape(url, quote=True)}">DexScreener</a>'
+            )
     sections.append("\n".join(meme_lines))
 
     # 8. Footer — MrCrypto (NO sources list)
@@ -1259,8 +1368,8 @@ def build_message(
 
     sections.append(
         "\n".join([
-            f"📌 {brand}",
-            "<i>آپدیت خودکار هر ۱۲ ساعت (۹ صبح و ۹ شب به وقت تهران)</i>",
+            f"{RLM}📌 {brand}",
+            f"{RLM}<i>آپدیت خودکار هر ۱۲ ساعت (۹ صبح و ۹ شب به وقت تهران)</i>",
         ])
     )
 
@@ -1276,6 +1385,7 @@ def split_telegram_message(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -
     """
     Split a formatted HTML message on DIVIDER section boundaries so Telegram
     never returns HTTP 400 'Message is too long' and HTML tags stay intact.
+    Adds a clean continuation header when splitting into multiple messages.
     """
     if len(text) <= max_len:
         return [text]
@@ -1311,6 +1421,19 @@ def split_telegram_message(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -
 
     if current:
         chunks.append(current)
+
+    if len(chunks) > 1:
+        labeled: list[str] = []
+        for idx, chunk in enumerate(chunks, start=1):
+            if idx == 1:
+                labeled.append(chunk)
+            else:
+                cont_header = f"{RLM}📄 <b>ادامه گزارش ({idx}/{len(chunks)})</b>\n{DIVIDER}\n"
+                if len(cont_header) + len(chunk) <= max_len:
+                    labeled.append(cont_header + chunk)
+                else:
+                    labeled.append(chunk)
+        return labeled
 
     return chunks
 
@@ -1383,7 +1506,7 @@ def main() -> int:
     usdt_toman, usdt_src = fetch_usdt_toman(session)
     tgju_data = fetch_tgju_market_data(session)
     gainers, gainers_src = fetch_top_gainers(session, binance_cache=binance_cache)
-    solana_memes, solana_src = fetch_solana_meme_coins(session)
+    solana_watchlist, solana_src = fetch_solana_new_watchlist(session)
 
     message = build_message(
         majors=majors,
@@ -1400,7 +1523,7 @@ def main() -> int:
         sekkeh_toman=tgju_data["sekkeh_toman"],
         gainers=gainers,
         gainers_src=gainers_src,
-        solana_memes=solana_memes,
+        solana_watchlist=solana_watchlist,
         solana_src=solana_src,
         channel_url=CHANNEL_URL,
     )
