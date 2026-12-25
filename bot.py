@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Version: v2.3
+# Version: v2.4
 """
-Telegram Market Price Auto-Poster (Persian) — v2.3
+Telegram Market Price Auto-Poster (Persian) — v2.4
 Runs on GitHub Actions every 12 hours (09:00 & 21:00 Iran/Tehran Time)
 with zero hardcoded secrets.
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import html
 import logging
+import math
 import os
 import re
 import sys
@@ -33,13 +34,14 @@ import requests
 # Version & Configuration
 # ---------------------------------------------------------------------------
 
-BOT_VERSION = "v2.3"
+BOT_VERSION = "v2.4"
 
 # Optional: paste your private Telegram channel invite link here,
 # OR set CHANNEL_URL as a GitHub Actions Secret (recommended).
 CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
 
 REQUEST_TIMEOUT = 12
+RUGCHECK_TIMEOUT = 6
 MAX_RETRIES = 2
 RETRY_BACKOFF_SECONDS = 1.5
 
@@ -90,17 +92,31 @@ MIN_GAINER_VOLUME_USD = 5_000_000.0
 MIN_GAINER_CHANGE_PCT = 20.0
 MAX_GAINERS_SHOWN = 10
 
-# Solana New High-Momentum Watchlist criteria
+# Solana Anti-Rug Watchlist Hard Gates
 SOLANA_WATCHLIST_LIMIT = 10
-SOLANA_MAX_AGE_DAYS = 30
+SOLANA_MIN_AGE_HOURS = 6.0
+SOLANA_MAX_AGE_DAYS = 30.0
+SOLANA_MIN_LIQUIDITY_USD = 50_000.0
 SOLANA_MIN_VOLUME_USD = 300_000.0
+SOLANA_MIN_FDV_USD = 150_000.0
+SOLANA_MIN_LIQ_FDV_RATIO = 0.05
+SOLANA_MIN_TXNS_24H = 500
+SOLANA_MIN_SELLS_24H = 50
+SOLANA_MIN_BUY_SELL_RATIO = 0.35
+SOLANA_MAX_BUY_SELL_RATIO = 6.0
+SOLANA_MIN_CHANGE_1H = -15.0
+SOLANA_MIN_CHANGE_6H = -25.0
+SOLANA_MIN_HOLDERS = 300
+SOLANA_MAX_RUGCHECK_LOOKUPS = 20
+SOLANA_RUGCHECK_DANGER_SCORE = 5000      # Raw RugCheck score danger threshold
+SOLANA_RUGCHECK_DANGER_NORM = 75         # Normalised 0-100 score danger threshold
 
 SOLANA_EXCLUDED_SYMBOLS = {
     "SOL", "WSOL", "USDC", "USDT", "WBTC", "WETH", "ETH", "BTC",
     "JLP", "JUP", "RAY", "MSOL", "JITOSOL", "BSOL", "INF", "PYTH",
     "ORCA", "BONK", "WIF", "POPCAT", "BOME", "MEW", "PENGU", "TRUMP",
     "FARTCOIN", "PNUT", "PYUSD", "USDH", "UXD", "DAI", "USDS", "CBBTC",
-    "TBTC", "EURC", "BONK", "HNT", "MOBILE", "IOT", "RNDR", "RENDER",
+    "TBTC", "EURC", "HNT", "MOBILE", "IOT", "RNDR", "RENDER",
     "KMNO", "DRIFT", "JTO", "W", "TNSR", "IO", "NOS", "SLERF", "MYRO",
 }
 
@@ -255,6 +271,13 @@ def to_float(value: Any) -> float | None:
         return None
 
 
+def to_int(value: Any) -> int | None:
+    val = to_float(value)
+    if val is None:
+        return None
+    return int(round(val))
+
+
 def parse_iso_datetime(raw: Any) -> datetime | None:
     if not raw:
         return None
@@ -275,14 +298,6 @@ def parse_iso_datetime(raw: Any) -> datetime | None:
 # ---------------------------------------------------------------------------
 
 def fmt_usd(price: float) -> str:
-    """
-    Format USD prices with dynamic precision so micro-priced coins
-    like FLOKI never display as $0.00:
-      - < $0.0001  -> 8 decimals
-      - < $0.01    -> 6 decimals
-      - < $1       -> 4 decimals
-      - >= $1      -> 2 decimals
-    """
     abs_p = abs(price)
     if abs_p < 0.0001:
         return f"${price:,.8f}"
@@ -345,7 +360,6 @@ def tehran_timestamp() -> str:
 # ---------------------------------------------------------------------------
 
 def fetch_binance_tickers(session: requests.Session) -> list[dict[str, Any]]:
-    """Fetch all 24h spot tickers from Binance public API (mirror-safe)."""
     last_err: Exception | None = None
     for endpoint in BINANCE_ENDPOINTS:
         try:
@@ -362,7 +376,6 @@ def fetch_major_crypto(
     session: requests.Session,
     binance_cache: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Fetch the 11 configured coins from CoinGecko with Binance fallback."""
     try:
         ids = ",".join(c["cg_id"] for c in MAJOR_COINS)
         data = get_json(
@@ -427,11 +440,6 @@ def fetch_yahoo_quote(
     session: requests.Session,
     symbol: str,
 ) -> tuple[float | None, float | None]:
-    """
-    Fetch price and daily % change from Yahoo Finance public chart API.
-    Handles weekends/holidays cleanly by using the last two valid daily closes
-    rather than 5-day chartPreviousClose.
-    """
     encoded = quote(symbol, safe="")
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}"
     data = get_json(session, url, params={"interval": "1d", "range": "5d"}, retries=1)
@@ -473,7 +481,6 @@ def fetch_yahoo_quote(
 
 
 def fetch_us_indices(session: requests.Session) -> tuple[list[dict[str, Any]], str]:
-    """Fetch NASDAQ (^IXIC) and Dow Jones (^DJI) from Yahoo Finance."""
     results: list[dict[str, Any]] = []
     any_ok = False
     for idx in US_INDICES:
@@ -503,7 +510,6 @@ def fetch_gold_xau(
     session: requests.Session,
     binance_cache: list[dict[str, Any]] | None = None,
 ) -> tuple[float | None, float | None, str]:
-    """Fetch XAU/USD from gold-api.com with Yahoo GC=F and Binance PAXGUSDT fallbacks."""
     try:
         data = get_json(session, "https://api.gold-api.com/price/XAU")
         price = to_float(data.get("price"))
@@ -543,7 +549,6 @@ def fetch_gold_xau(
 
 
 def fetch_brent_oil(session: requests.Session) -> tuple[float | None, float | None]:
-    """Fetch Brent Crude Oil (BZ=F) price and daily % change from Yahoo Finance."""
     try:
         price, change_pct = fetch_yahoo_quote(session, BRENT_OIL_SYMBOL)
         if price and price > 0:
@@ -554,7 +559,6 @@ def fetch_brent_oil(session: requests.Session) -> tuple[float | None, float | No
 
 
 def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
-    """Fetch live USDT/Toman from Nobitex with Wallex and Bitpin fallbacks."""
     try:
         data = get_json(session, "https://api.nobitex.ir/v3/orderbook/USDTIRT", retries=1)
         last_price = to_float(data.get("lastTradePrice"))
@@ -614,12 +618,6 @@ def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
 
 
 def fetch_tgju_market_data(session: requests.Session) -> dict[str, float | None]:
-    """
-    Fetch TGJU ajax.json ONCE per run and extract (in Toman = Rial / 10):
-      - usd_toman    (price_dollar_rl)
-      - gold18_toman (geram18)
-      - sekkeh_toman (sekee, fallback sekeb)
-    """
     result: dict[str, float | None] = {
         "usd_toman": None,
         "gold18_toman": None,
@@ -962,85 +960,278 @@ def fetch_top_gainers(
 
 
 # ---------------------------------------------------------------------------
-# Watchlist: 10 NEW High-Momentum Solana Meme Coins (<= 30 days)
+# Watchlist: Anti-Rug Quality Screener for New Solana Meme Coins (<= 30 days)
 # ---------------------------------------------------------------------------
 
-def filter_solana_watchlist(
+def fetch_rugcheck_report(session: requests.Session, mint: str) -> dict[str, Any] | None:
+    """
+    Fetch RugCheck.xyz public report summary for a Solana mint, falling back
+    to full /report if totalHolders is missing. Fast 6s timeout, graceful None
+    on error or rate limit.
+    """
+    summary_url = f"https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary"
+    report_url = f"https://api.rugcheck.xyz/v1/tokens/{mint}/report"
+
+    data: dict[str, Any] | None = None
+    try:
+        resp = get_json(session, summary_url, timeout=RUGCHECK_TIMEOUT, retries=0)
+        if isinstance(resp, dict):
+            data = resp
+    except Exception as exc:
+        logger.debug("RugCheck summary failed for %s: %s", mint, exc)
+
+    if data is None or data.get("totalHolders") is None:
+        try:
+            full = get_json(session, report_url, timeout=RUGCHECK_TIMEOUT, retries=0)
+            if isinstance(full, dict):
+                if data is None:
+                    data = full
+                else:
+                    # Merge missing fields from full report
+                    for key in ("totalHolders", "rugged", "score", "score_normalised", "risks"):
+                        if data.get(key) is None and full.get(key) is not None:
+                            data[key] = full.get(key)
+        except Exception as exc:
+            logger.debug("RugCheck full report failed for %s: %s", mint, exc)
+
+    return data
+
+
+def evaluate_rugcheck(report: dict[str, Any] | None) -> tuple[bool, str, float, int | None]:
+    """
+    Evaluate a RugCheck report.
+    Returns (is_safe, label, penalty, holders).
+    """
+    if not report or not isinstance(report, dict):
+        return True, "نامشخص", 0.5, None
+
+    holders = to_int(report.get("totalHolders"))
+    rugged = bool(report.get("rugged", False))
+    raw_score = to_float(report.get("score"))
+    norm_score = to_float(report.get("score_normalised"))
+    risks = report.get("risks") if isinstance(report.get("risks"), list) else []
+
+    if rugged:
+        return False, "راگ‌شده", 99.0, holders
+
+    if holders is not None and holders < SOLANA_MIN_HOLDERS:
+        return False, f"هولدر کم ({holders})", 99.0, holders
+
+    has_warn = False
+    for risk in risks:
+        if not isinstance(risk, dict):
+            continue
+        name = str(risk.get("name") or "").lower()
+        desc = str(risk.get("description") or "").lower()
+        level = str(risk.get("level") or "").lower()
+        combined = f"{name} {desc}"
+
+        if ("freeze authority" in combined or "mint authority" in combined) and level in ("danger", "high", "warn", ""):
+            return False, "دسترسی Mint/Freeze فعال", 99.0, holders
+        if level in ("danger", "high"):
+            has_warn = True
+
+    if norm_score is not None and norm_score >= SOLANA_RUGCHECK_DANGER_NORM:
+        return False, "ریسک بالا", 99.0, holders
+    if norm_score is None and raw_score is not None and raw_score >= SOLANA_RUGCHECK_DANGER_SCORE:
+        return False, "ریسک بالا", 99.0, holders
+
+    penalty = 0.0
+    if norm_score is not None:
+        penalty = (norm_score / 100.0) * 1.5
+    elif raw_score is not None:
+        penalty = min(raw_score / 5000.0, 1.5)
+
+    if has_warn or (norm_score is not None and norm_score >= 40) or (raw_score is not None and raw_score >= 1500):
+        return True, "🟡 متوسط", penalty + 0.6, holders
+
+    return True, "🟢 ایمن", penalty, holders
+
+
+def compute_quality_score(item: dict[str, Any]) -> float:
+    liq = max(item["liquidity"], 1.0)
+    vol = max(item["volume"], 1.0)
+    txns = max(item.get("txns_24h") or 1, 1)
+    holders = item.get("holders")
+    chg_24h = item["change_24h"]
+    chg_1h = item.get("change_1h")
+    chg_6h = item.get("change_6h")
+    rug_penalty = item.get("rug_penalty", 0.0)
+
+    score = (
+        1.8 * math.log10(liq)
+        + 1.6 * math.log10(vol)
+        + 1.2 * math.log10(txns)
+        + (0.9 * math.log10(max(holders, 1)) if holders else 0.0)
+        + 1.4 * math.log10(1.0 + min(max(chg_24h, 0.0), 500.0))
+        - rug_penalty
+    )
+    if chg_1h is not None:
+        if chg_1h > 0:
+            score += 0.6
+        elif chg_1h < -5:
+            score -= 0.4
+    if chg_6h is not None:
+        if chg_6h > 0:
+            score += 0.5
+        elif chg_6h < -10:
+            score -= 0.3
+    return score
+
+
+def passes_antirug_market_gates(
+    c: dict[str, Any],
+    ref_now: datetime,
+) -> tuple[bool, float]:
+    """
+    Apply all hard market/on-chain anti-rug gates (excluding RugCheck HTTP call).
+    Returns (passed, age_days).
+    """
+    contract = str(c.get("contract") or "").strip()
+    sym = str(c.get("symbol") or "").strip().upper()
+    price = to_float(c.get("price"))
+    liq = to_float(c.get("liquidity"))
+    vol = to_float(c.get("volume"))
+    fdv = to_float(c.get("fdv"))
+    chg_24h = to_float(c.get("change_24h"))
+    chg_1h = to_float(c.get("change_1h"))
+    chg_6h = to_float(c.get("change_6h"))
+    buys = to_int(c.get("buys_24h"))
+    sells = to_int(c.get("sells_24h"))
+    created_at = c.get("created_at")
+
+    if not contract or not sym:
+        return False, -1.0
+    if sym in SOLANA_EXCLUDED_SYMBOLS or is_excluded_symbol(sym):
+        return False, -1.0
+    if price is None or price <= 0:
+        return False, -1.0
+
+    # Age gate: 6 hours <= age <= 30 days
+    if not isinstance(created_at, datetime):
+        return False, -1.0
+    age_hours = (ref_now - created_at).total_seconds() / 3600.0
+    if age_hours < SOLANA_MIN_AGE_HOURS:
+        return False, -1.0
+    age_days = age_hours / 24.0
+    if age_days > SOLANA_MAX_AGE_DAYS:
+        return False, -1.0
+
+    # Liquidity gate
+    if liq is None or liq < SOLANA_MIN_LIQUIDITY_USD:
+        return False, -1.0
+
+    # Volume gate
+    if vol is None or vol < SOLANA_MIN_VOLUME_USD:
+        return False, -1.0
+
+    # FDV / Market cap & liquidity-to-FDV ratio gate
+    if fdv is not None:
+        if fdv < SOLANA_MIN_FDV_USD:
+            return False, -1.0
+        if fdv <= 0 or (liq / fdv) < SOLANA_MIN_LIQ_FDV_RATIO:
+            return False, -1.0
+
+    # Transactions & anti-honeypot gate
+    if buys is not None and sells is not None:
+        txns = buys + sells
+        if txns < SOLANA_MIN_TXNS_24H:
+            return False, -1.0
+        if sells < SOLANA_MIN_SELLS_24H:
+            return False, -1.0
+        ratio = buys / sells
+        if ratio < SOLANA_MIN_BUY_SELL_RATIO or ratio > SOLANA_MAX_BUY_SELL_RATIO:
+            return False, -1.0
+
+    # Anti-dump gate
+    if chg_24h is None or chg_24h <= 0:
+        return False, -1.0
+    if chg_1h is not None and chg_1h <= SOLANA_MIN_CHANGE_1H:
+        return False, -1.0
+    if chg_6h is not None and chg_6h <= SOLANA_MIN_CHANGE_6H:
+        return False, -1.0
+
+    return True, age_days
+
+
+def filter_solana_watchlist_antirug(
     candidates: list[dict[str, Any]],
     now_dt: datetime | None = None,
-    max_age_days: int = SOLANA_MAX_AGE_DAYS,
-    min_volume_usd: float = SOLANA_MIN_VOLUME_USD,
+    rugcheck_reports: dict[str, dict[str, Any] | None] | None = None,
     limit: int = SOLANA_WATCHLIST_LIMIT,
 ) -> list[dict[str, Any]]:
     """
-    Strictly filter Solana meme coin candidates:
-      - created within last `max_age_days` (0 <= age_days <= 30)
-      - 24h volume >= min_volume_usd ($300,000)
-      - positive 24h growth (change_24h > 0)
-      - exclude majors/stables/wrapped/legacy tokens
-      - deduplicate by mint/contract address keeping highest volume pool
-      - sort descending by 24h % growth, capped at `limit` (10)
+    Pure, testable anti-rug filter + deduplication + balanced quality ranking.
+    NEVER pads with failed/rugged tokens.
     """
     ref_now = now_dt or datetime.now(timezone.utc)
     best_by_mint: dict[str, dict[str, Any]] = {}
 
     for c in candidates:
-        contract = str(c.get("contract") or "").strip()
-        sym = str(c.get("symbol") or "").strip().upper()
+        passed, age_days = passes_antirug_market_gates(c, ref_now)
+        if not passed:
+            continue
+
+        contract = str(c["contract"]).strip()
+        sym = str(c["symbol"]).strip().upper()
         name = str(c.get("name") or sym).strip()
-        price = to_float(c.get("price"))
-        vol = to_float(c.get("volume"))
-        chg = to_float(c.get("change_24h"))
-        created_at = c.get("created_at")
+        liq = to_float(c.get("liquidity")) or 0.0
+        vol = to_float(c.get("volume")) or 0.0
+        fdv = to_float(c.get("fdv"))
+        buys = to_int(c.get("buys_24h"))
+        sells = to_int(c.get("sells_24h"))
+        txns = (buys + sells) if (buys is not None and sells is not None) else None
 
-        if not contract or not sym:
-            continue
-        if sym in SOLANA_EXCLUDED_SYMBOLS or is_excluded_symbol(sym):
-            continue
-        if price is None or price <= 0:
-            continue
-        if vol is None or vol < min_volume_usd:
-            continue
-        if chg is None or chg <= 0:
-            continue
-        if not isinstance(created_at, datetime):
-            continue
-
-        age_seconds = (ref_now - created_at).total_seconds()
-        if age_seconds < 0:
-            age_seconds = 0
-        age_days = age_seconds / 86400.0
-        if age_days > max_age_days:
-            continue
+        # RugCheck gate (when provided)
+        safety_label = "نامشخص"
+        rug_penalty = 0.0
+        holders: int | None = None
+        if rugcheck_reports is not None and contract in rugcheck_reports:
+            is_safe, safety_label, rug_penalty, holders = evaluate_rugcheck(rugcheck_reports[contract])
+            if not is_safe:
+                continue
 
         item = {
             "symbol": sym,
             "name": name,
-            "price": price,
-            "change_24h": chg,
+            "price": to_float(c.get("price")) or 0.0,
+            "change_24h": to_float(c.get("change_24h")) or 0.0,
+            "change_1h": to_float(c.get("change_1h")),
+            "change_6h": to_float(c.get("change_6h")),
+            "liquidity": liq,
+            "fdv": fdv,
             "volume": vol,
+            "buys_24h": buys,
+            "sells_24h": sells,
+            "txns_24h": txns,
+            "holders": holders,
+            "safety_label": safety_label,
+            "rug_penalty": rug_penalty,
             "age_days": max(0, int(age_days)),
             "contract": contract,
             "url": str(c.get("url") or f"https://dexscreener.com/solana/{contract}"),
-            "liquidity": to_float(c.get("liquidity")) or 0.0,
         }
+        item["quality_score"] = compute_quality_score(item)
 
         existing = best_by_mint.get(contract)
-        if existing is None or (item["volume"], item["liquidity"]) > (existing["volume"], existing["liquidity"]):
+        if existing is None or item["liquidity"] > existing["liquidity"]:
             best_by_mint[contract] = item
 
-    ranked = sorted(best_by_mint.values(), key=lambda x: x["change_24h"], reverse=True)
+    ranked = sorted(best_by_mint.values(), key=lambda x: x["quality_score"], reverse=True)
     return ranked[:limit]
 
 
-def _collect_geckoterminal_solana(session: requests.Session) -> list[dict[str, Any]]:
+def _collect_geckoterminal_mints(session: requests.Session) -> tuple[list[str], list[dict[str, Any]]]:
     urls = [
         "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1",
         "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=2",
         "https://api.geckoterminal.com/api/v2/networks/solana/pools?sort=h24_volume_usd_desc&page=1",
         "https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1",
     ]
-    out: list[dict[str, Any]] = []
+    mints: list[str] = []
+    seen: set[str] = set()
+    gt_candidates: list[dict[str, Any]] = []
+
     for url in urls:
         try:
             data = get_json(session, url, timeout=12, retries=1)
@@ -1059,31 +1250,41 @@ def _collect_geckoterminal_solana(session: requests.Session) -> list[dict[str, A
 
                 raw_name = str(attrs.get("name", ""))
                 sym = raw_name.split("/")[0].strip().upper() if "/" in raw_name else raw_name.strip().upper()
-                display_name = raw_name.split("/")[0].strip() if "/" in raw_name else raw_name.strip()
+                if sym in SOLANA_EXCLUDED_SYMBOLS or is_excluded_symbol(sym):
+                    continue
 
-                created_at = parse_iso_datetime(attrs.get("pool_created_at"))
-                price = to_float(attrs.get("base_token_price_usd"))
-                chg = to_float((attrs.get("price_change_percentage") or {}).get("h24"))
-                vol = to_float((attrs.get("volume_usd") or {}).get("h24"))
-                liq = to_float(attrs.get("reserve_in_usd")) or 0.0
+                if contract not in seen:
+                    seen.add(contract)
+                    mints.append(contract)
 
-                out.append({
+                txns_h24 = (attrs.get("transactions") or {}).get("h24") or {}
+                buys = to_int(txns_h24.get("buys"))
+                sells = to_int(txns_h24.get("sells"))
+                pct_obj = attrs.get("price_change_percentage") or {}
+
+                gt_candidates.append({
                     "symbol": sym,
-                    "name": display_name or sym,
-                    "price": price,
-                    "change_24h": chg,
-                    "volume": vol,
-                    "liquidity": liq,
-                    "created_at": created_at,
+                    "name": raw_name.split("/")[0].strip() if "/" in raw_name else sym,
+                    "price": to_float(attrs.get("base_token_price_usd")),
+                    "liquidity": to_float(attrs.get("reserve_in_usd")),
+                    "fdv": to_float(attrs.get("fdv_usd")) or to_float(attrs.get("market_cap_usd")),
+                    "volume": to_float((attrs.get("volume_usd") or {}).get("h24")),
+                    "change_24h": to_float(pct_obj.get("h24")),
+                    "change_6h": to_float(pct_obj.get("h6")),
+                    "change_1h": to_float(pct_obj.get("h1")),
+                    "buys_24h": buys,
+                    "sells_24h": sells,
+                    "created_at": parse_iso_datetime(attrs.get("pool_created_at")),
                     "contract": contract,
                     "url": f"https://dexscreener.com/solana/{contract}",
                 })
         except Exception as exc:
             logger.warning("GeckoTerminal Solana fetch failed (%s): %s", url, exc)
-    return out
+
+    return mints, gt_candidates
 
 
-def _collect_dexscreener_solana(session: requests.Session) -> list[dict[str, Any]]:
+def _collect_dexscreener_mints(session: requests.Session) -> list[str]:
     discovery_urls = [
         "https://api.dexscreener.com/token-boosts/top/v1",
         "https://api.dexscreener.com/token-profiles/latest/v1",
@@ -1106,11 +1307,18 @@ def _collect_dexscreener_solana(session: requests.Session) -> list[dict[str, Any
                     mints.append(addr)
         except Exception as exc:
             logger.warning("DexScreener discovery failed (%s): %s", url, exc)
+    return mints
 
+
+def _batch_fetch_dexscreener_tokens(
+    session: requests.Session,
+    mints: list[str],
+    max_total: int = 90,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    # Batch query up to 30 addresses per request (cap total at 60 to stay fast)
-    for start in range(0, min(len(mints), 60), 30):
-        batch = mints[start:start + 30]
+    unique_mints = list(dict.fromkeys(mints))[:max_total]
+    for start in range(0, len(unique_mints), 30):
+        batch = unique_mints[start:start + 30]
         if not batch:
             continue
         url = f"https://api.dexscreener.com/tokens/v1/solana/{','.join(batch)}"
@@ -1125,48 +1333,72 @@ def _collect_dexscreener_solana(session: requests.Session) -> list[dict[str, Any
                 contract = str(base.get("address") or "").strip()
                 sym = str(base.get("symbol") or "").strip().upper()
                 name = str(base.get("name") or sym).strip()
-                price = to_float(pair.get("priceUsd"))
-                vol = to_float((pair.get("volume") or {}).get("h24"))
-                chg = to_float((pair.get("priceChange") or {}).get("h24"))
-                liq = to_float((pair.get("liquidity") or {}).get("usd")) or 0.0
+                txns_h24 = (pair.get("txns") or {}).get("h24") or {}
+                pct_obj = pair.get("priceChange") or {}
                 pair_created_ms = to_float(pair.get("pairCreatedAt"))
                 created_at = (
                     datetime.fromtimestamp(pair_created_ms / 1000.0, tz=timezone.utc)
                     if pair_created_ms and pair_created_ms > 0
                     else None
                 )
-                pair_url = str(pair.get("url") or f"https://dexscreener.com/solana/{contract}")
-
                 out.append({
                     "symbol": sym,
                     "name": name,
-                    "price": price,
-                    "change_24h": chg,
-                    "volume": vol,
-                    "liquidity": liq,
+                    "price": to_float(pair.get("priceUsd")),
+                    "liquidity": to_float((pair.get("liquidity") or {}).get("usd")),
+                    "fdv": to_float(pair.get("marketCap")) or to_float(pair.get("fdv")),
+                    "volume": to_float((pair.get("volume") or {}).get("h24")),
+                    "change_24h": to_float(pct_obj.get("h24")),
+                    "change_6h": to_float(pct_obj.get("h6")),
+                    "change_1h": to_float(pct_obj.get("h1")),
+                    "buys_24h": to_int(txns_h24.get("buys")),
+                    "sells_24h": to_int(txns_h24.get("sells")),
                     "created_at": created_at,
                     "contract": contract,
-                    "url": pair_url,
+                    "url": str(pair.get("url") or f"https://dexscreener.com/solana/{contract}"),
                 })
         except Exception as exc:
             logger.warning("DexScreener batch token fetch failed: %s", exc)
-
     return out
 
 
 def fetch_solana_new_watchlist(session: requests.Session) -> tuple[list[dict[str, Any]], str]:
-    """Combine GeckoTerminal + DexScreener public APIs for the 10-coin Solana watchlist."""
-    candidates: list[dict[str, Any]] = []
-    gt = _collect_geckoterminal_solana(session)
-    ds = _collect_dexscreener_solana(session)
-    candidates.extend(gt)
-    candidates.extend(ds)
+    """
+    Discover Solana candidates from DexScreener + GeckoTerminal, apply hard
+    market/on-chain anti-rug gates, enrich top survivors with RugCheck.xyz,
+    and rank the clean survivors by balanced quality momentum score.
+    """
+    ds_mints = _collect_dexscreener_mints(session)
+    gt_mints, gt_candidates = _collect_geckoterminal_mints(session)
+    all_mints = list(dict.fromkeys(ds_mints + gt_mints))
 
+    ds_candidates = _batch_fetch_dexscreener_tokens(session, all_mints, max_total=90) if all_mints else []
+    candidates = ds_candidates + gt_candidates
     if not candidates:
         return [], "unavailable"
 
-    filtered = filter_solana_watchlist(candidates)
-    return filtered, "ok"
+    # Stage 1: hard market/on-chain gates (fast, zero RugCheck calls yet)
+    prelim = filter_solana_watchlist_antirug(
+        candidates,
+        rugcheck_reports=None,
+        limit=SOLANA_MAX_RUGCHECK_LOOKUPS,
+    )
+    if not prelim:
+        return [], "ok"
+
+    # Stage 2: enrich top survivors with RugCheck.xyz (capped at 20 lookups)
+    rugcheck_reports: dict[str, dict[str, Any] | None] = {}
+    for item in prelim:
+        mint = item["contract"]
+        rugcheck_reports[mint] = fetch_rugcheck_report(session, mint)
+
+    # Stage 3: re-filter with RugCheck safety gate & re-rank top 10
+    final = filter_solana_watchlist_antirug(
+        candidates,
+        rugcheck_reports=rugcheck_reports,
+        limit=SOLANA_WATCHLIST_LIMIT,
+    )
+    return final, "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -1202,7 +1434,7 @@ def build_message(
         ])
     )
 
-    # 2. Major Crypto (11 coins) — RLM right-aligned, Persian first, LRI numeric pair
+    # 2. Major Crypto (11 coins)
     crypto_lines = [f"{RLM}🪙 <b>ارزهای دیجیتال (تغییرات ۲۴ ساعته)</b>"]
     if majors:
         for coin in majors:
@@ -1219,7 +1451,7 @@ def build_message(
         crypto_lines.append(f"{RLM}• در حال حاضر در دسترس نیست")
     sections.append("\n".join(crypto_lines))
 
-    # 3. US Stock Indices — RLM right-aligned, Persian first, LRI numeric pair
+    # 3. US Stock Indices
     idx_lines = [f"{RLM}🇺🇸 <b>شاخص‌های بورس آمریکا (تغییرات روزانه)</b>"]
     for idx in indices:
         name = html.escape(idx["name"])
@@ -1324,38 +1556,70 @@ def build_message(
                 )
     sections.append("\n".join(gainer_lines))
 
-    # 7. Watchlist: 10 NEW High-Momentum Solana Meme Coins (<= 30 days)
-    meme_lines = [f"{RLM}🐸 <b>واچ‌لیست ۱۰ میم‌کوین جدید و پررشد سولانا — ۳۰ روز اخیر</b>"]
+    # 7. Anti-Rug Solana Meme Coin Watchlist (<= 30 days)
+    meme_lines = [f"{RLM}🛡 <b>واچ‌لیست میم‌کوین‌های سالم و جدید سولانا (ضدراگ — ۳۰ روز اخیر)</b>"]
     if solana_src == "unavailable":
         meme_lines.append(f"{RLM}• اطلاعات این بخش در حال حاضر در دسترس نیست.")
     elif not solana_watchlist:
         meme_lines.append(
-            f"{RLM}• فعلاً توکن جدیدی (زیر ۳۰ روز) با حجم بالای ۳۰۰ هزار دلار و رشد مثبت یافت نشد."
+            f"{RLM}• در این لحظه هیچ توکن جدیدی از تمام فیلترهای سخت‌گیرانه ضدراگ عبور نکرد."
         )
     else:
+        if len(solana_watchlist) < SOLANA_WATCHLIST_LIMIT:
+            meme_lines.append(
+                f"{RLM}<i>فقط {len(solana_watchlist)} توکن از فیلترهای ضدراگ عبور کرد</i>"
+            )
         for i, m in enumerate(solana_watchlist, start=1):
             sym = html.escape(m["symbol"])
             name = html.escape(m.get("name") or sym)
             price_s = fmt_usd(m["price"])
-            chg = m["change_24h"]
+            chg_24h = m["change_24h"]
+            chg_1h = m.get("change_1h")
+            liq_s = fmt_compact_usd(m["liquidity"])
+            fdv_s = fmt_compact_usd(m["fdv"]) if m.get("fdv") else "نامشخص"
             vol_s = fmt_compact_usd(m["volume"])
+            txns = m.get("txns_24h")
+            buys = m.get("buys_24h")
+            sells = m.get("sells_24h")
+            holders = m.get("holders")
             age_d = m["age_days"]
+            safety = html.escape(m.get("safety_label") or "نامشخص")
             contract = html.escape(m["contract"])
-            url = m["url"]
+            dex_url = html.escape(m["url"], quote=True)
+            rc_url = html.escape(f"https://rugcheck.xyz/tokens/{m['contract']}", quote=True)
 
             title = f"{name} ({sym})" if name.upper() != sym.upper() else sym
             meme_lines.append(f"{RLM}<b>{i}. {title}</b>")
+
+            if chg_1h is not None:
+                meme_lines.append(
+                    f"{RLM}   قیمت: {LRI}<code>{price_s}</code>{PDI} | رشد ۲۴س: {LRI}<code>{fmt_pct_value(chg_24h)}</code>{PDI} | ۱س: {LRI}<code>{fmt_pct_value(chg_1h)}</code>{PDI} {fmt_change_dot(chg_1h)}"
+                )
+            else:
+                meme_lines.append(
+                    f"{RLM}   قیمت: {LRI}<code>{price_s}</code>{PDI} | رشد ۲۴س: {LRI}<code>{fmt_pct_value(chg_24h)}</code>{PDI} 🟢"
+                )
+
             meme_lines.append(
-                f"{RLM}   قیمت: {LRI}<code>{price_s}</code>{PDI} | رشد ۲۴ساعت: {LRI}<code>{fmt_pct_value(chg)}</code>{PDI} 🟢"
+                f"{RLM}   نقدینگی: {LRI}<code>{liq_s}</code>{PDI} | مارکت‌کپ: {LRI}<code>{fdv_s}</code>{PDI}"
             )
+
+            if txns is not None and buys is not None and sells is not None:
+                meme_lines.append(
+                    f"{RLM}   حجم ۲۴س: {LRI}<code>{vol_s}</code>{PDI} | معاملات: {LRI}<code>{txns:,}</code>{PDI} (خرید/فروش: {LRI}<code>{buys:,}/{sells:,}</code>{PDI})"
+                )
+            else:
+                meme_lines.append(f"{RLM}   حجم ۲۴س: {LRI}<code>{vol_s}</code>{PDI}")
+
+            holders_str = f"{LRI}<code>{holders:,}</code>{PDI}" if holders is not None else "نامشخص"
             meme_lines.append(
-                f"{RLM}   حجم ۲۴ساعت: {LRI}<code>{vol_s}</code>{PDI} | سن: {LRI}<code>{age_d}</code>{PDI} روز"
+                f"{RLM}   هولدرها: {holders_str} | سن: {LRI}<code>{age_d}</code>{PDI} روز | امنیت: {safety}"
             )
             meme_lines.append(
                 f"{RLM}   کانتراکت: {LRI}<code>{contract}</code>{PDI}"
             )
             meme_lines.append(
-                f'{RLM}   🔗 <a href="{html.escape(url, quote=True)}">DexScreener</a>'
+                f'{RLM}   🔗 <a href="{dex_url}">DexScreener</a> | <a href="{rc_url}">RugCheck</a>'
             )
     sections.append("\n".join(meme_lines))
 
@@ -1382,11 +1646,6 @@ def build_message(
 # ---------------------------------------------------------------------------
 
 def split_telegram_message(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -> list[str]:
-    """
-    Split a formatted HTML message on DIVIDER section boundaries so Telegram
-    never returns HTTP 400 'Message is too long' and HTML tags stay intact.
-    Adds a clean continuation header when splitting into multiple messages.
-    """
     if len(text) <= max_len:
         return [text]
 
