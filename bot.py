@@ -7,6 +7,9 @@ with zero hardcoded secrets.
 Required environment variables (except in --dry-run mode):
   - TELEGRAM_BOT_TOKEN
   - TELEGRAM_CHAT_ID
+
+Optional environment variable:
+  - CHANNEL_URL   (Telegram channel invite link or @username URL for MrCrypto footer)
 """
 
 from __future__ import annotations
@@ -29,9 +32,23 @@ import requests
 # Configuration
 # ---------------------------------------------------------------------------
 
+# Optional: paste your private Telegram channel invite link here,
+# OR set CHANNEL_URL as a GitHub Actions Secret (recommended).
+CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
+
 REQUEST_TIMEOUT = 12
 MAX_RETRIES = 2
 RETRY_BACKOFF_SECONDS = 1.5
+
+TELEGRAM_MAX_MESSAGE_LEN = 3900  # Safety margin under Telegram's 4096-char limit
+
+DIVIDER = "━━━━━━━━━━━━━━━━━━"
+
+# Unicode BiDi controls to prevent RTL/LTR price & percentage swapping in Telegram
+LRM = "\u200e"  # Left-to-Right Mark
+LRI = "\u2066"  # Left-to-Right Isolate
+RLI = "\u2067"  # Right-to-Left Isolate
+PDI = "\u2069"  # Pop Directional Isolate
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -65,13 +82,78 @@ BINANCE_ENDPOINTS = [
 
 MIN_GAINER_VOLUME_USD = 5_000_000.0
 MIN_GAINER_CHANGE_PCT = 20.0
-MAX_GAINERS_SHOWN = 12
+MAX_GAINERS_SHOWN = 10
+
+SOLANA_MEME_LIMIT = 5
 
 LEVERAGED_SUFFIXES = ("UP", "DOWN", "BULL", "BEAR")
 STABLECOIN_BASES = {
     "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "USDP", "DAI", "USDD",
     "EUR", "EURI", "AEUR", "GBP", "BRL", "TRY", "RUB", "JPY", "USD1",
     "BFUSD", "RWUSD", "USTC",
+}
+
+CHAIN_LABELS = {
+    "solana": "Solana",
+    "bsc": "BSC",
+    "binance-smart-chain": "BSC",
+    "ethereum": "Ethereum",
+    "base": "Base",
+    "ton": "TON",
+    "the-open-network": "TON",
+    "arbitrum": "Arbitrum",
+    "arbitrum-one": "Arbitrum",
+    "polygon": "Polygon",
+    "polygon-pos": "Polygon",
+    "avalanche": "Avalanche",
+    "optimism": "Optimism",
+    "optimistic-ethereum": "Optimism",
+    "sui": "Sui",
+    "tron": "TRON",
+    "aptos": "Aptos",
+    "near": "NEAR",
+    "fantom": "Fantom",
+    "cronos": "Cronos",
+    "linea": "Linea",
+    "scroll": "Scroll",
+    "blast": "Blast",
+    "mantle": "Mantle",
+    "zksync": "zkSync",
+    "hyperliquid": "Hyperliquid",
+    "berachain": "Berachain",
+    "worldchain": "World Chain",
+    "sonic": "Sonic",
+    "abstract": "Abstract",
+}
+
+NATIVE_L1_NETWORKS = {
+    "BTC": "Bitcoin",
+    "ETH": "Ethereum",
+    "SOL": "Solana",
+    "BNB": "BNB Chain",
+    "XRP": "XRP Ledger",
+    "ADA": "Cardano",
+    "DOGE": "Dogecoin",
+    "LTC": "Litecoin",
+    "BCH": "Bitcoin Cash",
+    "TRX": "TRON",
+    "TON": "TON",
+    "SUI": "Sui",
+    "APT": "Aptos",
+    "AVAX": "Avalanche",
+    "DOT": "Polkadot",
+    "ATOM": "Cosmos",
+    "NEAR": "NEAR",
+    "XLM": "Stellar",
+    "ALGO": "Algorand",
+    "ICP": "Internet Computer",
+    "HBAR": "Hedera",
+    "SEI": "Sei",
+    "INJ": "Injective",
+    "TIA": "Celestia",
+    "KAS": "Kaspa",
+    "ETC": "Ethereum Classic",
+    "FIL": "Filecoin",
 }
 
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
@@ -156,7 +238,7 @@ def to_float(value: Any) -> float | None:
 
 
 # ---------------------------------------------------------------------------
-# Formatting helpers
+# Formatting helpers (BiDi-safe for Telegram RTL/LTR mixing)
 # ---------------------------------------------------------------------------
 
 def fmt_usd(price: float) -> str:
@@ -178,22 +260,39 @@ def fmt_usd(price: float) -> str:
     return f"${price:,.2f}"
 
 
+def fmt_compact_usd(amount: float) -> str:
+    if amount >= 1_000_000_000:
+        return f"${amount / 1_000_000_000:,.2f}B"
+    if amount >= 1_000_000:
+        return f"${amount / 1_000_000:,.1f}M"
+    if amount >= 1_000:
+        return f"${amount / 1_000:,.1f}K"
+    return f"${amount:,.0f}"
+
+
 def fmt_index(value: float) -> str:
     return f"{value:,.2f}"
 
 
 def fmt_toman(amount: float) -> str:
-    return f"{round(amount):,} تومان"
+    return f"{round(amount):,}"
 
 
-def fmt_change(pct: float | None) -> str:
+def fmt_change_code(pct: float | None) -> str:
     if pct is None:
         return "نامشخص"
     if pct > 0:
-        return f"+{pct:.2f}% 🟢"
+        return f"<code>+{pct:.2f}%</code> 🟢"
     if pct < 0:
-        return f"{pct:.2f}% 🔴"
-    return "0.00% ⚪"
+        return f"<code>{pct:.2f}%</code> 🔴"
+    return "<code>0.00%</code> ⚪"
+
+
+def fmt_chain_label(raw_chain: str | None) -> str:
+    if not raw_chain:
+        return ""
+    key = raw_chain.strip().lower()
+    return CHAIN_LABELS.get(key, raw_chain.strip().title())
 
 
 def tehran_timestamp() -> str:
@@ -225,7 +324,6 @@ def fetch_major_crypto(
     binance_cache: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Fetch the 11 configured coins from CoinGecko with Binance fallback."""
-    # Primary: CoinGecko
     try:
         ids = ",".join(c["cg_id"] for c in MAJOR_COINS)
         data = get_json(
@@ -261,7 +359,6 @@ def fetch_major_crypto(
     except Exception as exc:
         logger.warning("CoinGecko major crypto fetch failed: %s", exc)
 
-    # Fallback: Binance 24hr ticker
     try:
         tickers = binance_cache if binance_cache is not None else fetch_binance_tickers(session)
         by_symbol = {t["symbol"]: t for t in tickers if isinstance(t, dict) and "symbol" in t}
@@ -308,7 +405,6 @@ def fetch_yahoo_quote(
     entry = results[0]
     meta = entry.get("meta", {}) if isinstance(entry, dict) else {}
 
-    # Extract non-null daily closes
     raw_closes = (
         entry.get("indicators", {})
         .get("quote", [{}])[0]
@@ -323,7 +419,6 @@ def fetch_yahoo_quote(
         return None, None
 
     prev_close: float | None = None
-    # Prefer the previous session close from valid daily closes for range=5d
     if len(valid_closes) >= 2:
         prev_close = valid_closes[-2]
     else:
@@ -369,11 +464,7 @@ def fetch_gold_xau(
     session: requests.Session,
     binance_cache: list[dict[str, Any]] | None = None,
 ) -> tuple[float | None, float | None, str]:
-    """
-    Fetch global gold ounce (XAU/USD) from gold-api.com,
-    falling back to Yahoo Finance GC=F and then Binance PAXGUSDT.
-    """
-    # 1) Primary: gold-api.com
+    """Fetch XAU/USD from gold-api.com with Yahoo GC=F and Binance PAXGUSDT fallbacks."""
     try:
         data = get_json(session, "https://api.gold-api.com/price/XAU")
         price = to_float(data.get("price"))
@@ -382,7 +473,6 @@ def fetch_gold_xau(
     except Exception as exc:
         logger.warning("gold-api.com XAU fetch failed: %s", exc)
 
-    # 2) Fallback 1: Yahoo Finance Gold Futures (GC=F)
     try:
         price, change_pct = fetch_yahoo_quote(session, "GC=F")
         if price and price > 0:
@@ -390,7 +480,6 @@ def fetch_gold_xau(
     except Exception as exc:
         logger.warning("Yahoo GC=F fallback failed: %s", exc)
 
-    # 3) Fallback 2: Binance PAXGUSDT
     try:
         if binance_cache is not None:
             for item in binance_cache:
@@ -416,7 +505,6 @@ def fetch_gold_xau(
 
 def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
     """Fetch live USDT/Toman from Nobitex with Wallex and Bitpin fallbacks."""
-    # 1) Nobitex v3 orderbook (returns Rials)
     try:
         data = get_json(session, "https://api.nobitex.ir/v3/orderbook/USDTIRT", retries=1)
         last_price = to_float(data.get("lastTradePrice"))
@@ -425,7 +513,6 @@ def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
     except Exception as exc:
         logger.warning("Nobitex v3 orderbook failed: %s", exc)
 
-    # 2) Nobitex market/stats (returns Rials)
     try:
         data = get_json(
             session,
@@ -441,7 +528,6 @@ def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
     except Exception as exc:
         logger.warning("Nobitex market/stats failed: %s", exc)
 
-    # 3) Wallex public markets (returns Toman directly for USDTTMN)
     try:
         data = get_json(session, "https://api.wallex.ir/v1/markets", retries=1)
         symbols = data.get("result", {}).get("symbols", {})
@@ -452,7 +538,6 @@ def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
     except Exception as exc:
         logger.warning("Wallex USDT/TMN fallback failed: %s", exc)
 
-    # 4) Bitpin public tickers/markets (returns Toman for USDT_IRT)
     try:
         data = get_json(session, "https://api.bitpin.market/v1/mkt/tickers/", retries=1)
         if isinstance(data, list):
@@ -480,7 +565,6 @@ def fetch_usdt_toman(session: requests.Session) -> tuple[float | None, str]:
 
 def fetch_usd_toman(session: requests.Session) -> tuple[float | None, str]:
     """Fetch Iran free-market USD/Toman from public TGJU endpoints."""
-    # 1) TGJU ajax.json (price_dollar_rl in Rial -> divide by 10 for Toman)
     try:
         data = get_json(session, "https://call1.tgju.org/ajax.json", timeout=12, retries=1)
         current = data.get("current", {}) if isinstance(data, dict) else {}
@@ -491,7 +575,6 @@ def fetch_usd_toman(session: requests.Session) -> tuple[float | None, str]:
     except Exception as exc:
         logger.warning("TGJU ajax.json failed: %s", exc)
 
-    # 2) TGJU widget tmp endpoint
     try:
         data = get_json(
             session,
@@ -526,18 +609,187 @@ def is_excluded_symbol(base: str) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Contract & Link Enrichment (DexScreener + CoinGecko fallback)
+# ---------------------------------------------------------------------------
+
+def lookup_dexscreener_token(
+    session: requests.Session,
+    symbol: str,
+    preferred_chain: str | None = None,
+) -> dict[str, Any] | None:
+    """
+    Search DexScreener for the highest-liquidity pair matching baseToken.symbol.
+    Returns dict with keys: chain, contract, url, link_label.
+    """
+    sym_upper = symbol.strip().upper()
+    try:
+        data = get_json(
+            session,
+            "https://api.dexscreener.com/latest/dex/search",
+            params={"q": sym_upper},
+            timeout=10,
+            retries=1,
+        )
+        pairs = data.get("pairs") if isinstance(data, dict) else None
+        if not isinstance(pairs, list):
+            return None
+
+        matches = []
+        for pair in pairs:
+            if not isinstance(pair, dict):
+                continue
+            base = pair.get("baseToken") or {}
+            base_sym = str(base.get("symbol", "")).strip().upper()
+            address = str(base.get("address", "")).strip()
+            chain_id = str(pair.get("chainId", "")).strip().lower()
+            url = str(pair.get("url", "")).strip()
+            liq = to_float((pair.get("liquidity") or {}).get("usd")) or 0.0
+            if base_sym != sym_upper or not address:
+                continue
+            if preferred_chain and chain_id != preferred_chain.lower():
+                continue
+            matches.append({
+                "chain": fmt_chain_label(chain_id),
+                "contract": address,
+                "url": url or f"https://dexscreener.com/{chain_id}/{address}",
+                "link_label": "DexScreener",
+                "liquidity": liq,
+            })
+
+        if not matches:
+            return None
+        matches.sort(key=lambda x: x["liquidity"], reverse=True)
+        return matches[0]
+    except Exception as exc:
+        logger.warning("DexScreener lookup failed for %s: %s", sym_upper, exc)
+        return None
+
+
+def lookup_coingecko_contract(
+    session: requests.Session,
+    symbol: str,
+    cg_id: str | None = None,
+    preferred_chain: str | None = None,
+) -> dict[str, Any] | None:
+    """
+    Fallback lookup on CoinGecko for token contract, chain, and page URL.
+    """
+    sym_upper = symbol.strip().upper()
+    try:
+        resolved_id = cg_id
+        if not resolved_id:
+            search = get_json(
+                session,
+                "https://api.coingecko.com/api/v3/search",
+                params={"query": sym_upper},
+                timeout=10,
+                retries=1,
+            )
+            coins = search.get("coins") if isinstance(search, dict) else []
+            exact = [c for c in coins if str(c.get("symbol", "")).upper() == sym_upper]
+            if not exact:
+                return None
+            exact.sort(key=lambda c: c.get("market_cap_rank") or 999999)
+            resolved_id = exact[0].get("id")
+        if not resolved_id:
+            return None
+
+        detail = get_json(
+            session,
+            f"https://api.coingecko.com/api/v3/coins/{resolved_id}",
+            params={
+                "localization": "false",
+                "tickers": "false",
+                "market_data": "false",
+                "community_data": "false",
+                "developer_data": "false",
+                "sparkline": "false",
+            },
+            timeout=10,
+            retries=1,
+        )
+        platforms = detail.get("platforms") if isinstance(detail, dict) else {}
+        cg_url = f"https://www.coingecko.com/en/coins/{resolved_id}"
+
+        if isinstance(platforms, dict):
+            if preferred_chain:
+                for plat, addr in platforms.items():
+                    if preferred_chain.lower() in plat.lower() and addr:
+                        return {
+                            "chain": fmt_chain_label(plat),
+                            "contract": str(addr).strip(),
+                            "url": cg_url,
+                            "link_label": "CoinGecko",
+                        }
+            for plat, addr in platforms.items():
+                if plat and addr and str(addr).strip():
+                    return {
+                        "chain": fmt_chain_label(plat),
+                        "contract": str(addr).strip(),
+                        "url": cg_url,
+                        "link_label": "CoinGecko",
+                    }
+
+        return {
+            "chain": NATIVE_L1_NETWORKS.get(sym_upper, ""),
+            "contract": None,
+            "url": cg_url,
+            "link_label": "CoinGecko",
+        }
+    except Exception as exc:
+        logger.warning("CoinGecko contract lookup failed for %s: %s", sym_upper, exc)
+        return None
+
+
+def enrich_token_info(
+    session: requests.Session,
+    symbol: str,
+    cg_id: str | None = None,
+    preferred_chain: str | None = None,
+) -> dict[str, Any]:
+    """Resolve contract address, blockchain label, and DexScreener/CoinGecko link."""
+    sym_upper = symbol.strip().upper()
+    info = lookup_dexscreener_token(session, sym_upper, preferred_chain=preferred_chain)
+    if info and info.get("contract"):
+        return info
+
+    cg_info = lookup_coingecko_contract(
+        session,
+        sym_upper,
+        cg_id=cg_id,
+        preferred_chain=preferred_chain,
+    )
+    if cg_info:
+        return cg_info
+
+    return {
+        "chain": NATIVE_L1_NETWORKS.get(sym_upper, ""),
+        "contract": None,
+        "url": f"https://dexscreener.com/search?q={quote(sym_upper)}",
+        "link_label": "DexScreener",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Top Gainers (> +20% in 24h)
+# ---------------------------------------------------------------------------
+
 def fetch_top_gainers(
     session: requests.Session,
     binance_cache: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """
-    Return liquid USDT spot pairs strictly > +20.0% in 24h (max 12),
-    sorted descending by 24h percentage change.
+    Return liquid USDT spot pairs strictly > +20.0% in 24h (max 10),
+    sorted descending by 24h percentage change, enriched with contract,
+    blockchain name, and clickable link.
     """
+    candidates: list[dict[str, Any]] = []
+    source = "unavailable"
+
     # Primary: Binance spot 24hr tickers
     try:
         tickers = binance_cache if binance_cache is not None else fetch_binance_tickers(session)
-        candidates: list[dict[str, Any]] = []
         for t in tickers:
             symbol = str(t.get("symbol", ""))
             if not symbol.endswith("USDT"):
@@ -567,173 +819,430 @@ def fetch_top_gainers(
                 "price": last_price,
                 "change_24h": pct,
                 "volume": quote_vol,
+                "cg_id": None,
             })
 
         candidates.sort(key=lambda x: x["change_24h"], reverse=True)
-        return candidates[:MAX_GAINERS_SHOWN], "Binance"
+        candidates = candidates[:MAX_GAINERS_SHOWN]
+        source = "Binance"
     except Exception as exc:
         logger.warning("Binance top gainers fetch failed: %s", exc)
 
     # Fallback: CoinGecko top-250 by volume
+    if source == "unavailable":
+        try:
+            data = get_json(
+                session,
+                "https://api.coingecko.com/api/v3/coins/markets",
+                params={
+                    "vs_currency": "usd",
+                    "order": "volume_desc",
+                    "per_page": 250,
+                    "page": 1,
+                    "sparkline": "false",
+                    "price_change_percentage": "24h",
+                },
+            )
+            for row in data:
+                if not isinstance(row, dict):
+                    continue
+                sym = str(row.get("symbol", "")).upper()
+                if not sym or is_excluded_symbol(sym):
+                    continue
+                pct = to_float(row.get("price_change_percentage_24h"))
+                vol = to_float(row.get("total_volume"))
+                price = to_float(row.get("current_price"))
+                if (
+                    pct is None
+                    or vol is None
+                    or price is None
+                    or price <= 0
+                    or vol < MIN_GAINER_VOLUME_USD
+                    or pct <= MIN_GAINER_CHANGE_PCT
+                ):
+                    continue
+                candidates.append({
+                    "symbol": sym,
+                    "price": price,
+                    "change_24h": pct,
+                    "volume": vol,
+                    "cg_id": row.get("id"),
+                })
+
+            candidates.sort(key=lambda x: x["change_24h"], reverse=True)
+            candidates = candidates[:MAX_GAINERS_SHOWN]
+            source = "CoinGecko"
+        except Exception as exc:
+            logger.warning("CoinGecko top gainers fallback failed: %s", exc)
+
+    # Enrich each gainer with contract, chain label, and link
+    for g in candidates:
+        sym = g["symbol"]
+        if sym in NATIVE_L1_NETWORKS:
+            g["chain"] = NATIVE_L1_NETWORKS[sym]
+            g["contract"] = None
+            g["is_native"] = True
+            cg_info = lookup_coingecko_contract(session, sym, cg_id=g.get("cg_id"))
+            g["url"] = (cg_info or {}).get("url") or f"https://www.coingecko.com/en/coins/{sym.lower()}"
+            g["link_label"] = "CoinGecko"
+        else:
+            info = enrich_token_info(session, sym, cg_id=g.get("cg_id"))
+            g["chain"] = info.get("chain") or ""
+            g["contract"] = info.get("contract")
+            g["is_native"] = False
+            g["url"] = info.get("url") or f"https://dexscreener.com/search?q={quote(sym)}"
+            g["link_label"] = info.get("link_label") or "DexScreener"
+
+    return candidates, source
+
+
+# ---------------------------------------------------------------------------
+# Top 5 Solana Meme Coins
+# ---------------------------------------------------------------------------
+
+def fetch_solana_meme_coins(session: requests.Session) -> tuple[list[dict[str, Any]], str]:
+    """
+    Fetch top 5 Solana meme coins by 24h trading volume.
+    Primary: CoinGecko category=solana-meme-coins + contract enrichment.
+    Fallback: GeckoTerminal Solana trending pools.
+    """
+    # 1) Primary: CoinGecko solana-meme-coins sorted by volume
     try:
         data = get_json(
             session,
             "https://api.coingecko.com/api/v3/coins/markets",
             params={
                 "vs_currency": "usd",
+                "category": "solana-meme-coins",
                 "order": "volume_desc",
-                "per_page": 250,
+                "per_page": 15,
                 "page": 1,
                 "sparkline": "false",
                 "price_change_percentage": "24h",
             },
+            retries=1,
         )
-        candidates = []
-        for row in data:
-            if not isinstance(row, dict):
+        if isinstance(data, list) and data:
+            coins: list[dict[str, Any]] = []
+            for row in data:
+                if len(coins) >= SOLANA_MEME_LIMIT:
+                    break
+                if not isinstance(row, dict):
+                    continue
+                sym = str(row.get("symbol", "")).strip().upper()
+                name = str(row.get("name", sym)).strip()
+                cg_id = row.get("id")
+                price = to_float(row.get("current_price"))
+                chg = to_float(row.get("price_change_percentage_24h"))
+                vol = to_float(row.get("total_volume"))
+                if not sym or price is None or price <= 0 or vol is None:
+                    continue
+
+                info = enrich_token_info(
+                    session,
+                    sym,
+                    cg_id=cg_id,
+                    preferred_chain="solana",
+                )
+                contract = info.get("contract")
+                if not contract and cg_id:
+                    cg_url = f"https://www.coingecko.com/en/coins/{cg_id}"
+                    url = info.get("url") or cg_url
+                    link_label = info.get("link_label") or "CoinGecko"
+                elif contract:
+                    url = info.get("url") or f"https://dexscreener.com/solana/{contract}"
+                    link_label = info.get("link_label") or "DexScreener"
+                else:
+                    url = f"https://www.coingecko.com/en/coins/{cg_id}" if cg_id else f"https://dexscreener.com/search?q={quote(sym)}"
+                    link_label = "CoinGecko" if cg_id else "DexScreener"
+
+                coins.append({
+                    "symbol": sym,
+                    "name": name,
+                    "price": price,
+                    "change_24h": chg,
+                    "volume": vol,
+                    "contract": contract,
+                    "url": url,
+                    "link_label": link_label,
+                })
+            if coins:
+                return coins, "CoinGecko"
+    except Exception as exc:
+        logger.warning("CoinGecko Solana meme coins fetch failed: %s", exc)
+
+    # 2) Fallback: GeckoTerminal Solana trending pools
+    try:
+        data = get_json(
+            session,
+            "https://api.geckoterminal.com/api/v2/networks/solana/trending_pools",
+            retries=1,
+        )
+        pools = data.get("data") if isinstance(data, dict) else []
+        seen_contracts: set[str] = set()
+        coins = []
+        for pool in pools:
+            if not isinstance(pool, dict):
                 continue
-            sym = str(row.get("symbol", "")).upper()
+            attrs = pool.get("attributes") or {}
+            rel = (pool.get("relationships") or {}).get("base_token", {}).get("data", {})
+            token_id = str(rel.get("id", ""))
+            contract = token_id.split("_", 1)[1] if "_" in token_id else ""
+            if not contract or contract in seen_contracts:
+                continue
+
+            raw_name = str(attrs.get("name", ""))
+            sym = raw_name.split("/")[0].strip().upper() if "/" in raw_name else raw_name.strip().upper()
             if not sym or is_excluded_symbol(sym):
                 continue
-            pct = to_float(row.get("price_change_percentage_24h"))
-            vol = to_float(row.get("total_volume"))
-            price = to_float(row.get("current_price"))
-            if (
-                pct is None
-                or vol is None
-                or price is None
-                or price <= 0
-                or vol < MIN_GAINER_VOLUME_USD
-                or pct <= MIN_GAINER_CHANGE_PCT
-            ):
+
+            price = to_float(attrs.get("base_token_price_usd"))
+            chg = to_float((attrs.get("price_change_percentage") or {}).get("h24"))
+            vol = to_float((attrs.get("volume_usd") or {}).get("h24"))
+            if price is None or price <= 0 or vol is None:
                 continue
-            candidates.append({
+
+            seen_contracts.add(contract)
+            coins.append({
                 "symbol": sym,
+                "name": sym,
                 "price": price,
-                "change_24h": pct,
+                "change_24h": chg,
                 "volume": vol,
+                "contract": contract,
+                "url": f"https://dexscreener.com/solana/{contract}",
+                "link_label": "DexScreener",
             })
 
-        candidates.sort(key=lambda x: x["change_24h"], reverse=True)
-        return candidates[:MAX_GAINERS_SHOWN], "CoinGecko"
+        coins.sort(key=lambda x: x["volume"], reverse=True)
+        if coins:
+            return coins[:SOLANA_MEME_LIMIT], "GeckoTerminal"
     except Exception as exc:
-        logger.warning("CoinGecko top gainers fallback failed: %s", exc)
+        logger.warning("GeckoTerminal Solana fallback failed: %s", exc)
 
     return [], "unavailable"
 
 
 # ---------------------------------------------------------------------------
-# Message Builder (Telegram HTML)
+# Message Builder (Telegram HTML, strictly BiDi-safe)
 # ---------------------------------------------------------------------------
 
 def build_message(
     majors: list[dict[str, Any]],
-    majors_src: str,
     indices: list[dict[str, Any]],
-    indices_src: str,
     gold_price: float | None,
     gold_change: float | None,
     gold_src: str,
     usd_toman: float | None,
-    usd_src: str,
     usdt_toman: float | None,
     usdt_src: str,
     gainers: list[dict[str, Any]],
     gainers_src: str,
+    solana_memes: list[dict[str, Any]],
+    solana_src: str,
+    channel_url: str | None = None,
 ) -> str:
-    lines: list[str] = []
+    sections: list[str] = []
 
-    lines.append("📊 <b>گزارش بازارهای مالی</b>")
-    lines.append(f"🕒 {html.escape(tehran_timestamp())}")
-    lines.append("━━━━━━━━━━━━━━━━━━")
+    # 1. Header
+    sections.append(
+        "\n".join([
+            "📊 <b>گزارش بازارهای مالی</b>",
+            f"🕒 {html.escape(tehran_timestamp())}",
+        ])
+    )
 
-    # 1. Major Crypto (11 coins)
-    lines.append("🪙 <b>ارزهای دیجیتال (تغییرات ۲۴ ساعته)</b>")
+    # 2. Major Crypto (11 coins) — strictly LTR-isolated price & %
+    crypto_lines = ["🪙 <b>ارزهای دیجیتال (تغییرات ۲۴ ساعته)</b>"]
     if majors:
         for coin in majors:
             sym = html.escape(coin["symbol"])
             name = html.escape(coin["name"])
             price_s = fmt_usd(coin["price"])
-            chg_s = fmt_change(coin["change_24h"])
-            lines.append(f"• <b>{sym}</b> ({name}): <code>{price_s}</code>  |  {chg_s}")
+            chg_s = fmt_change_code(coin["change_24h"])
+            crypto_lines.append(
+                f"{LRM}• <b>{sym}</b> ({RLI}{name}{PDI}): {LRI}<code>{price_s}</code> | {chg_s}{PDI}"
+            )
     else:
-        lines.append("• در حال حاضر در دسترس نیست")
+        crypto_lines.append("• در حال حاضر در دسترس نیست")
+    sections.append("\n".join(crypto_lines))
 
-    lines.append("")
-
-    # 2. US Stock Indices
-    lines.append("🇺🇸 <b>شاخص‌های بورس آمریکا (تغییرات روزانه)</b>")
+    # 3. US Stock Indices — strictly LTR-isolated price & %
+    idx_lines = ["🇺🇸 <b>شاخص‌های بورس آمریکا (تغییرات روزانه)</b>"]
     for idx in indices:
         name = html.escape(idx["name"])
         label = html.escape(idx["label"])
         if idx["price"] is not None:
             price_s = fmt_index(idx["price"])
-            chg_s = fmt_change(idx["change_pct"])
-            lines.append(f"• <b>{name}</b> ({label}): <code>{price_s}</code>  |  {chg_s}")
+            chg_s = fmt_change_code(idx["change_pct"])
+            idx_lines.append(
+                f"{LRM}• <b>{label}</b> ({RLI}{name}{PDI}): {LRI}<code>{price_s}</code> | {chg_s}{PDI}"
+            )
         else:
-            lines.append(f"• <b>{name}</b> ({label}): در دسترس نیست")
+            idx_lines.append(f"{LRM}• <b>{label}</b> ({RLI}{name}{PDI}): {RLI}در دسترس نیست{PDI}")
+    sections.append("\n".join(idx_lines))
 
-    lines.append("")
-
-    # 3. Global Gold Ounce
-    lines.append("🥇 <b>انس جهانی طلا (XAU/USD)</b>")
+    # 4. Global Gold Ounce
+    gold_lines = ["🥇 <b>انس جهانی طلا (XAU/USD)</b>"]
     if gold_price is not None:
-        gold_line = f"• <b>XAU/USD</b>: <code>{fmt_usd(gold_price)}</code>"
+        numeric_part = f"<code>{fmt_usd(gold_price)}</code>"
         if gold_change is not None:
-            gold_line += f"  |  {fmt_change(gold_change)}"
+            numeric_part += f" | {fmt_change_code(gold_change)}"
+        line = f"{LRM}• <b>XAU/USD</b>: {LRI}{numeric_part}{PDI}"
         if "جایگزین" in gold_src:
-            gold_line += f"  <i>({html.escape(gold_src)})</i>"
-        lines.append(gold_line)
+            line += f" <i>({RLI}{html.escape(gold_src)}{PDI})</i>"
+        gold_lines.append(line)
     else:
-        lines.append("• در حال حاضر در دسترس نیست")
+        gold_lines.append("• در حال حاضر در دسترس نیست")
+    sections.append("\n".join(gold_lines))
 
-    lines.append("")
-
-    # 4. Iran Dollar & Tether
-    lines.append("🇮🇷 <b>بازار ارز ایران (تومان)</b>")
+    # 5. Iran Dollar & Tether
+    fx_lines = ["🇮🇷 <b>بازار ارز ایران (تومان)</b>"]
     if usd_toman is not None:
-        lines.append(f"• <b>دلار آزاد</b>: <code>{fmt_toman(usd_toman)}</code>")
+        fx_lines.append(
+            f"{LRM}• {RLI}دلار آزاد{PDI}: {LRI}<code>{fmt_toman(usd_toman)}</code>{PDI} {RLI}تومان{PDI}"
+        )
     else:
-        lines.append("• <b>دلار آزاد</b>: در دسترس نیست")
+        fx_lines.append(f"{LRM}• {RLI}دلار آزاد{PDI}: {RLI}در دسترس نیست{PDI}")
 
     if usdt_toman is not None:
-        lines.append(f"• <b>تتر (USDT)</b>: <code>{fmt_toman(usdt_toman)}</code> <i>({html.escape(usdt_src)})</i>")
+        fx_lines.append(
+            f"{LRM}• <b>USDT</b> ({RLI}تتر{PDI}): {LRI}<code>{fmt_toman(usdt_toman)}</code>{PDI} {RLI}تومان{PDI} <i>({RLI}{html.escape(usdt_src)}{PDI})</i>"
+        )
     else:
-        lines.append("• <b>تتر (USDT)</b>: در دسترس نیست")
+        fx_lines.append(f"{LRM}• <b>USDT</b> ({RLI}تتر{PDI}): {RLI}در دسترس نیست{PDI}")
+    sections.append("\n".join(fx_lines))
 
-    lines.append("")
-
-    # 5. Top Gainers > +20%
-    lines.append("🚀 <b>ارزهای با رشد بالای ۲۰٪ (۲۴ ساعت گذشته)</b>")
+    # 6. Top Gainers > +20% (with contract, chain & link)
+    gainer_lines = ["🚀 <b>ارزهای با رشد بالای ۲۰٪ (۲۴ ساعت گذشته)</b>"]
     if gainers_src == "unavailable":
-        lines.append("• اطلاعات این بخش در حال حاضر در دسترس نیست.")
+        gainer_lines.append("• اطلاعات این بخش در حال حاضر در دسترس نیست.")
     elif not gainers:
-        lines.append("• در ۲۴ ساعت گذشته ارز معتبری رشد بالای ۲۰٪ نداشته است.")
+        gainer_lines.append("• در ۲۴ ساعت گذشته ارز معتبری رشد بالای ۲۰٪ نداشته است.")
     else:
         for g in gainers:
             sym = html.escape(g["symbol"])
             price_s = fmt_usd(g["price"])
             pct = g["change_24h"]
-            lines.append(f"• <b>{sym}</b>: <code>{price_s}</code>  |  <b>+{pct:.1f}%</b> 🔥")
+            chain = html.escape(g.get("chain") or "")
+            contract = g.get("contract")
+            url = g.get("url") or ""
+            link_label = html.escape(g.get("link_label") or "DexScreener")
 
-    # Footer with sources used
-    sources_used = [
-        src for src in (majors_src, indices_src, gold_src, usdt_src, usd_src, gainers_src)
-        if src != "unavailable"
-    ]
+            gainer_lines.append(
+                f"{LRM}• <b>{sym}</b>: {LRI}<code>{price_s}</code> | <b>+{pct:.1f}%</b> 🔥{PDI}"
+            )
+            if contract:
+                chain_text = f"شبکه: {chain}" if chain else "کانتراکت"
+                gainer_lines.append(
+                    f"  {RLI}{chain_text}{PDI}: <code>{html.escape(contract)}</code>"
+                )
+            elif g.get("is_native") and chain:
+                gainer_lines.append(f"  کوین بومی شبکه {chain} (بدون کانتراکت)")
+            else:
+                gainer_lines.append("  کانتراکت در دسترس نیست")
 
-    lines.append("━━━━━━━━━━━━━━━━━━")
-    if sources_used:
-        src_text = "، ".join(dict.fromkeys(sources_used))
-        lines.append(f"<i>منابع: {html.escape(src_text)}</i>")
-    lines.append("<i>آپدیت خودکار هر ۱۲ ساعت (۹ صبح و ۹ شب به وقت تهران)</i>")
+            if url:
+                gainer_lines.append(
+                    f'  🔗 <a href="{html.escape(url, quote=True)}">{link_label}</a>'
+                )
+    sections.append("\n".join(gainer_lines))
 
-    return "\n".join(lines)
+    # 7. Top 5 Solana Meme Coins
+    meme_lines = ["🐸 <b>۵ میم‌کوین برتر سولانا (بر اساس حجم ۲۴ ساعته)</b>"]
+    if solana_src == "unavailable" or not solana_memes:
+        meme_lines.append("• اطلاعات این بخش در حال حاضر در دسترس نیست.")
+    else:
+        for i, m in enumerate(solana_memes, start=1):
+            sym = html.escape(m["symbol"])
+            name = html.escape(m.get("name") or sym)
+            price_s = fmt_usd(m["price"])
+            chg_s = fmt_change_code(m.get("change_24h"))
+            vol_s = fmt_compact_usd(m["volume"])
+            contract = m.get("contract")
+            url = m.get("url") or ""
+            link_label = html.escape(m.get("link_label") or "DexScreener")
+
+            title = f"<b>{sym}</b> ({name})" if name.upper() != sym.upper() else f"<b>{sym}</b>"
+            meme_lines.append(
+                f"{LRM}{i}. {title}: {LRI}<code>{price_s}</code> | {chg_s}{PDI}"
+            )
+            meme_lines.append(f"{LRM}  {RLI}حجم ۲۴ساعته{PDI}: {LRI}<code>{vol_s}</code>{PDI}")
+            if contract:
+                meme_lines.append(f"  {RLI}کانتراکت سولانا{PDI}: <code>{html.escape(contract)}</code>")
+            else:
+                meme_lines.append("  کانتراکت در دسترس نیست")
+            if url:
+                meme_lines.append(
+                    f'  🔗 <a href="{html.escape(url, quote=True)}">{link_label}</a>'
+                )
+    sections.append("\n".join(meme_lines))
+
+    # 8. Footer — MrCrypto (no sources list)
+    url = (channel_url if channel_url is not None else CHANNEL_URL).strip()
+    if url:
+        brand = f'<a href="{html.escape(url, quote=True)}"><b>MrCrypto</b></a>'
+    else:
+        brand = "<b>MrCrypto</b>"
+
+    sections.append(
+        "\n".join([
+            f"📌 {brand}",
+            "<i>آپدیت خودکار هر ۱۲ ساعت (۹ صبح و ۹ شب به وقت تهران)</i>",
+        ])
+    )
+
+    sep = f"\n{DIVIDER}\n"
+    return sep.join(sections)
 
 
 # ---------------------------------------------------------------------------
-# Telegram Sender
+# Telegram Splitter & Sender (4096-char safe)
 # ---------------------------------------------------------------------------
+
+def split_telegram_message(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -> list[str]:
+    """
+    Split a formatted HTML message on DIVIDER section boundaries so Telegram
+    never returns HTTP 400 'Message is too long' and HTML tags stay intact.
+    """
+    if len(text) <= max_len:
+        return [text]
+
+    sep = f"\n{DIVIDER}\n"
+    sections = text.split(sep)
+    chunks: list[str] = []
+    current = ""
+
+    for section in sections:
+        candidate = section if not current else f"{current}{sep}{section}"
+        if len(candidate) <= max_len:
+            current = candidate
+            continue
+
+        if current:
+            chunks.append(current)
+            current = ""
+
+        if len(section) <= max_len:
+            current = section
+        else:
+            # Fallback: split oversized single section on newline boundary
+            buf = ""
+            for line in section.split("\n"):
+                line_cand = line if not buf else f"{buf}\n{line}"
+                if len(line_cand) <= max_len:
+                    buf = line_cand
+                else:
+                    if buf:
+                        chunks.append(buf)
+                    buf = line
+            current = buf
+
+    if current:
+        chunks.append(current)
+
+    return chunks
+
 
 def send_telegram_message(
     session: requests.Session,
@@ -742,19 +1251,25 @@ def send_telegram_message(
     text: str,
 ) -> None:
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    resp = session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Telegram API error HTTP {resp.status_code}: {resp.text}")
-    data = resp.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"Telegram API returned ok=false: {data}")
-    logger.info("Message sent successfully to Telegram.")
+    chunks = split_telegram_message(text, max_len=TELEGRAM_MAX_MESSAGE_LEN)
+    for idx, chunk in enumerate(chunks, start=1):
+        payload = {
+            "chat_id": chat_id,
+            "text": chunk,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        resp = session.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Telegram API error on part {idx}/{len(chunks)} HTTP {resp.status_code}: {resp.text}"
+            )
+        data = resp.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram API returned ok=false on part {idx}/{len(chunks)}: {data}")
+        if idx < len(chunks):
+            time.sleep(0.5)
+    logger.info("Sent %d message part(s) successfully to Telegram.", len(chunks))
 
 
 # ---------------------------------------------------------------------------
@@ -782,38 +1297,42 @@ def main() -> int:
 
     session = make_session()
 
-    # Pre-fetch Binance ticker list once so major fallback, gold fallback, and gainers reuse it
     binance_cache: list[dict[str, Any]] | None = None
     try:
         binance_cache = fetch_binance_tickers(session)
     except Exception as exc:
         logger.warning("Could not pre-fetch Binance 24hr tickers: %s", exc)
 
-    majors, majors_src = fetch_major_crypto(session, binance_cache=binance_cache)
-    indices, indices_src = fetch_us_indices(session)
+    majors, _ = fetch_major_crypto(session, binance_cache=binance_cache)
+    indices, _ = fetch_us_indices(session)
     gold_price, gold_change, gold_src = fetch_gold_xau(session, binance_cache=binance_cache)
     usdt_toman, usdt_src = fetch_usdt_toman(session)
-    usd_toman, usd_src = fetch_usd_toman(session)
+    usd_toman, _ = fetch_usd_toman(session)
     gainers, gainers_src = fetch_top_gainers(session, binance_cache=binance_cache)
+    solana_memes, solana_src = fetch_solana_meme_coins(session)
 
     message = build_message(
         majors=majors,
-        majors_src=majors_src,
         indices=indices,
-        indices_src=indices_src,
         gold_price=gold_price,
         gold_change=gold_change,
         gold_src=gold_src,
         usd_toman=usd_toman,
-        usd_src=usd_src,
         usdt_toman=usdt_toman,
         usdt_src=usdt_src,
         gainers=gainers,
         gainers_src=gainers_src,
+        solana_memes=solana_memes,
+        solana_src=solana_src,
+        channel_url=CHANNEL_URL,
     )
 
     if args.dry_run:
-        print(message)
+        chunks = split_telegram_message(message, max_len=TELEGRAM_MAX_MESSAGE_LEN)
+        for i, chunk in enumerate(chunks, start=1):
+            if len(chunks) > 1:
+                print(f"=== PART {i}/{len(chunks)} ({len(chunk)} chars) ===")
+            print(chunk)
         return 0
 
     send_telegram_message(session, bot_token, chat_id, message)
