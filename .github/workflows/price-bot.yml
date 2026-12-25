@@ -1,0 +1,32 @@
+name: Telegram Price Auto-Poster
+
+on:
+  schedule:
+    # Runs every 12 hours at 09:00 AM & 09:00 PM Iran/Tehran Time (UTC+03:30)
+    # 05:30 UTC = 09:00 IRST | 17:30 UTC = 21:00 IRST
+    - cron: '30 5,17 * * *'
+  workflow_dispatch:
+
+jobs:
+  post-prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Send market update to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python bot.py
