@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# Version: v2.4
+# Version: v2.5
 """
-Telegram Market Price Auto-Poster (Persian) — v2.4
-Runs on GitHub Actions every 12 hours (09:00 & 21:00 Iran/Tehran Time)
+Telegram Market Price Auto-Poster (Persian) — v2.5
+Runs on GitHub Actions 3 times daily (08:00, 14:00 & 20:00 Iran/Tehran Time)
 with zero hardcoded secrets.
 
 Required environment variables (except in --dry-run mode):
@@ -34,11 +34,14 @@ import requests
 # Version & Configuration
 # ---------------------------------------------------------------------------
 
-BOT_VERSION = "v2.4"
+BOT_VERSION = "v2.5"
 
 # Optional: paste your private Telegram channel invite link here,
 # OR set CHANNEL_URL as a GitHub Actions Secret (recommended).
 CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
+
+# Disabled by default in v2.5 (set env ENABLE_SOLANA_WATCHLIST=1 to re-enable)
+ENABLE_SOLANA_WATCHLIST = os.getenv("ENABLE_SOLANA_WATCHLIST", "0") == "1"
 
 REQUEST_TIMEOUT = 12
 RUGCHECK_TIMEOUT = 6
@@ -1421,8 +1424,9 @@ def build_message(
     gainers: list[dict[str, Any]],
     gainers_src: str,
     solana_watchlist: list[dict[str, Any]],
-    solana_src: str,
+    solana_src: str = "disabled",
     channel_url: str | None = None,
+    include_solana_watchlist: bool = ENABLE_SOLANA_WATCHLIST,
 ) -> str:
     sections: list[str] = []
 
@@ -1556,72 +1560,73 @@ def build_message(
                 )
     sections.append("\n".join(gainer_lines))
 
-    # 7. Anti-Rug Solana Meme Coin Watchlist (<= 30 days)
-    meme_lines = [f"{RLM}🛡 <b>واچ‌لیست میم‌کوین‌های سالم و جدید سولانا (ضدراگ — ۳۰ روز اخیر)</b>"]
-    if solana_src == "unavailable":
-        meme_lines.append(f"{RLM}• اطلاعات این بخش در حال حاضر در دسترس نیست.")
-    elif not solana_watchlist:
-        meme_lines.append(
-            f"{RLM}• در این لحظه هیچ توکن جدیدی از تمام فیلترهای سخت‌گیرانه ضدراگ عبور نکرد."
-        )
-    else:
-        if len(solana_watchlist) < SOLANA_WATCHLIST_LIMIT:
+    # 7. Anti-Rug Solana Meme Coin Watchlist (<= 30 days) — disabled by default in v2.5
+    if include_solana_watchlist:
+        meme_lines = [f"{RLM}🛡 <b>واچ‌لیست میم‌کوین‌های سالم و جدید سولانا (ضدراگ — ۳۰ روز اخیر)</b>"]
+        if solana_src == "unavailable":
+            meme_lines.append(f"{RLM}• اطلاعات این بخش در حال حاضر در دسترس نیست.")
+        elif not solana_watchlist:
             meme_lines.append(
-                f"{RLM}<i>فقط {len(solana_watchlist)} توکن از فیلترهای ضدراگ عبور کرد</i>"
+                f"{RLM}• در این لحظه هیچ توکن جدیدی از تمام فیلترهای سخت‌گیرانه ضدراگ عبور نکرد."
             )
-        for i, m in enumerate(solana_watchlist, start=1):
-            sym = html.escape(m["symbol"])
-            name = html.escape(m.get("name") or sym)
-            price_s = fmt_usd(m["price"])
-            chg_24h = m["change_24h"]
-            chg_1h = m.get("change_1h")
-            liq_s = fmt_compact_usd(m["liquidity"])
-            fdv_s = fmt_compact_usd(m["fdv"]) if m.get("fdv") else "نامشخص"
-            vol_s = fmt_compact_usd(m["volume"])
-            txns = m.get("txns_24h")
-            buys = m.get("buys_24h")
-            sells = m.get("sells_24h")
-            holders = m.get("holders")
-            age_d = m["age_days"]
-            safety = html.escape(m.get("safety_label") or "نامشخص")
-            contract = html.escape(m["contract"])
-            dex_url = html.escape(m["url"], quote=True)
-            rc_url = html.escape(f"https://rugcheck.xyz/tokens/{m['contract']}", quote=True)
-
-            title = f"{name} ({sym})" if name.upper() != sym.upper() else sym
-            meme_lines.append(f"{RLM}<b>{i}. {title}</b>")
-
-            if chg_1h is not None:
+        else:
+            if len(solana_watchlist) < SOLANA_WATCHLIST_LIMIT:
                 meme_lines.append(
-                    f"{RLM}   قیمت: {LRI}<code>{price_s}</code>{PDI} | رشد ۲۴س: {LRI}<code>{fmt_pct_value(chg_24h)}</code>{PDI} | ۱س: {LRI}<code>{fmt_pct_value(chg_1h)}</code>{PDI} {fmt_change_dot(chg_1h)}"
+                    f"{RLM}<i>فقط {len(solana_watchlist)} توکن از فیلترهای ضدراگ عبور کرد</i>"
                 )
-            else:
+            for i, m in enumerate(solana_watchlist, start=1):
+                sym = html.escape(m["symbol"])
+                name = html.escape(m.get("name") or sym)
+                price_s = fmt_usd(m["price"])
+                chg_24h = m["change_24h"]
+                chg_1h = m.get("change_1h")
+                liq_s = fmt_compact_usd(m["liquidity"])
+                fdv_s = fmt_compact_usd(m["fdv"]) if m.get("fdv") else "نامشخص"
+                vol_s = fmt_compact_usd(m["volume"])
+                txns = m.get("txns_24h")
+                buys = m.get("buys_24h")
+                sells = m.get("sells_24h")
+                holders = m.get("holders")
+                age_d = m["age_days"]
+                safety = html.escape(m.get("safety_label") or "نامشخص")
+                contract = html.escape(m["contract"])
+                dex_url = html.escape(m["url"], quote=True)
+                rc_url = html.escape(f"https://rugcheck.xyz/tokens/{m['contract']}", quote=True)
+
+                title = f"{name} ({sym})" if name.upper() != sym.upper() else sym
+                meme_lines.append(f"{RLM}<b>{i}. {title}</b>")
+
+                if chg_1h is not None:
+                    meme_lines.append(
+                        f"{RLM}   قیمت: {LRI}<code>{price_s}</code>{PDI} | رشد ۲۴س: {LRI}<code>{fmt_pct_value(chg_24h)}</code>{PDI} | ۱س: {LRI}<code>{fmt_pct_value(chg_1h)}</code>{PDI} {fmt_change_dot(chg_1h)}"
+                    )
+                else:
+                    meme_lines.append(
+                        f"{RLM}   قیمت: {LRI}<code>{price_s}</code>{PDI} | رشد ۲۴س: {LRI}<code>{fmt_pct_value(chg_24h)}</code>{PDI} 🟢"
+                    )
+
                 meme_lines.append(
-                    f"{RLM}   قیمت: {LRI}<code>{price_s}</code>{PDI} | رشد ۲۴س: {LRI}<code>{fmt_pct_value(chg_24h)}</code>{PDI} 🟢"
+                    f"{RLM}   نقدینگی: {LRI}<code>{liq_s}</code>{PDI} | مارکت‌کپ: {LRI}<code>{fdv_s}</code>{PDI}"
                 )
 
-            meme_lines.append(
-                f"{RLM}   نقدینگی: {LRI}<code>{liq_s}</code>{PDI} | مارکت‌کپ: {LRI}<code>{fdv_s}</code>{PDI}"
-            )
+                if txns is not None and buys is not None and sells is not None:
+                    meme_lines.append(
+                        f"{RLM}   حجم ۲۴س: {LRI}<code>{vol_s}</code>{PDI} | معاملات: {LRI}<code>{txns:,}</code>{PDI} (خرید/فروش: {LRI}<code>{buys:,}/{sells:,}</code>{PDI})"
+                    )
+                else:
+                    meme_lines.append(f"{RLM}   حجم ۲۴س: {LRI}<code>{vol_s}</code>{PDI}")
 
-            if txns is not None and buys is not None and sells is not None:
+                holders_str = f"{LRI}<code>{holders:,}</code>{PDI}" if holders is not None else "نامشخص"
                 meme_lines.append(
-                    f"{RLM}   حجم ۲۴س: {LRI}<code>{vol_s}</code>{PDI} | معاملات: {LRI}<code>{txns:,}</code>{PDI} (خرید/فروش: {LRI}<code>{buys:,}/{sells:,}</code>{PDI})"
+                    f"{RLM}   هولدرها: {holders_str} | سن: {LRI}<code>{age_d}</code>{PDI} روز | امنیت: {safety}"
                 )
-            else:
-                meme_lines.append(f"{RLM}   حجم ۲۴س: {LRI}<code>{vol_s}</code>{PDI}")
-
-            holders_str = f"{LRI}<code>{holders:,}</code>{PDI}" if holders is not None else "نامشخص"
-            meme_lines.append(
-                f"{RLM}   هولدرها: {holders_str} | سن: {LRI}<code>{age_d}</code>{PDI} روز | امنیت: {safety}"
-            )
-            meme_lines.append(
-                f"{RLM}   کانتراکت: {LRI}<code>{contract}</code>{PDI}"
-            )
-            meme_lines.append(
-                f'{RLM}   🔗 <a href="{dex_url}">DexScreener</a> | <a href="{rc_url}">RugCheck</a>'
-            )
-    sections.append("\n".join(meme_lines))
+                meme_lines.append(
+                    f"{RLM}   کانتراکت: {LRI}<code>{contract}</code>{PDI}"
+                )
+                meme_lines.append(
+                    f'{RLM}   🔗 <a href="{dex_url}">DexScreener</a> | <a href="{rc_url}">RugCheck</a>'
+                )
+        sections.append("\n".join(meme_lines))
 
     # 8. Footer — MrCrypto (NO sources list)
     url = (channel_url if channel_url is not None else CHANNEL_URL).strip()
@@ -1633,7 +1638,7 @@ def build_message(
     sections.append(
         "\n".join([
             f"{RLM}📌 {brand}",
-            f"{RLM}<i>آپدیت خودکار هر ۱۲ ساعت (۹ صبح و ۹ شب به وقت تهران)</i>",
+            f"{RLM}<i>آپدیت خودکار: ۸ صبح، ۲ بعدازظهر و ۸ شب به وقت تهران</i>",
         ])
     )
 
@@ -1765,7 +1770,10 @@ def main() -> int:
     usdt_toman, usdt_src = fetch_usdt_toman(session)
     tgju_data = fetch_tgju_market_data(session)
     gainers, gainers_src = fetch_top_gainers(session, binance_cache=binance_cache)
-    solana_watchlist, solana_src = fetch_solana_new_watchlist(session)
+    if ENABLE_SOLANA_WATCHLIST:
+        solana_watchlist, solana_src = fetch_solana_new_watchlist(session)
+    else:
+        solana_watchlist, solana_src = [], "disabled"
 
     message = build_message(
         majors=majors,
@@ -1785,6 +1793,7 @@ def main() -> int:
         solana_watchlist=solana_watchlist,
         solana_src=solana_src,
         channel_url=CHANNEL_URL,
+        include_solana_watchlist=ENABLE_SOLANA_WATCHLIST,
     )
 
     if args.dry_run:
